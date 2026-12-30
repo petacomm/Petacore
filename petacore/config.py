@@ -44,6 +44,43 @@ DEFAULTS = {
     # A random name for this computer, so Drive knows which machine sent
     # the latest copy. Nothing personal: it is not the hostname.
     "machine_id": "",
+    # The one-time installation notice to Petacomm (see heartbeat.py):
+    # on unless turned off, sent at most once.
+    "heartbeat_enabled": True,
+    "heartbeat_sent": False,
+    "heartbeat_tries": 0,
+    "heartbeat_id": "",
+    # Dated archives of a website, each in its own folder on Drive (see
+    # sitearchive.py). Archiving on every upload is off until asked for,
+    # and 0 keeps every archive ever taken.
+    "site_archive_on_sync": False,
+    "site_archive_keep": 0,
+    # Where projects go: "gdrive" or "nextcloud", chosen in the setup and
+    # changeable in Settings. Google Drive is what everyone had before the
+    # choice existed, so it stays the default and nobody's sync moves.
+    "backup_provider": "gdrive",
+    # Nextcloud (see nextcloud.py and ncsync.py). Only where and how often
+    # are kept here; the app password, the backup password and the
+    # passphrase of the certificate's key are in the keyring or nowhere.
+    # The server is Petacomm's own; an empty folder means
+    # "Petacomm Petacore", the same name the Drive folder has.
+    "nc_server": "https://dataops.kotechsoft.com",
+    "nc_user": "",
+    "nc_folder": "",
+    "nc_device": "",
+    # Retention. Both 0 keep every backup ever made: nothing is removed
+    # from the server until the user sets a limit themselves.
+    "nc_keep_count": 0,
+    "nc_keep_days": 0,
+    # The live copy is a real sync: what changes here is sent a few seconds
+    # after it stops changing, and what other computers sent is looked for
+    # every minute — one small request, so a minute costs next to nothing
+    # and a second computer is never long behind. On by default, as on Drive.
+    "nc_autosync": True,
+    "nc_check_minutes": 1,
+    # A sealed backup of each project once a day, and only when something
+    # changed since the last one. 0 leaves backups to the user's own hand.
+    "nc_backup_hours": 24,
     # APT repositories. Each entry is one archive: where its tree lives,
     # which key signs it and where it is published. Nothing secret is kept
     # here — publishing over SSH authenticates with a key, never a stored

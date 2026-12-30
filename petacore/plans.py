@@ -1,5 +1,5 @@
-"""Next Updates plans: storage model shared by both builds, and the
-Google Drive synchronisation for them.
+"""Next Updates plans: how they are stored, and how they are kept in step
+with the place projects go — Google Drive or Nextcloud.
 
 On disk each plan is stored as:
 
@@ -120,3 +120,29 @@ def sync_with_drive(project_path: str, project_name: str):
     """Two-way: merge what is on Drive with what is local, then upload."""
     pull_from_drive(project_path, project_name)
     return push_to_drive(project_path, project_name)
+
+
+# --------------------------------------------------------------------------- #
+# Nextcloud
+# --------------------------------------------------------------------------- #
+def sync_with_nextcloud(project_path: str, project_name: str):
+    """Two-way, as with Drive: what Nextcloud holds is merged into the list
+    here, then the merged list goes back."""
+    from . import ncsync
+    payload = ncsync.get_json(project_name, REMOTE_NAME)
+    if isinstance(payload, dict):
+        save(project_path, merge(load(project_path),
+                                 payload.get("plans", [])))
+    plans = load(project_path)
+    ncsync.put_json(project_name, REMOTE_NAME, {
+        "version": 1, "project": project_name, "updated": time.time(),
+        "plans": plans})
+    return len(plans)
+
+
+def sync(project_path: str, project_name: str):
+    """Keep the plans in step with wherever this computer sends projects."""
+    from . import ncsync
+    if ncsync.provider() == "nextcloud":
+        return sync_with_nextcloud(project_path, project_name)
+    return sync_with_drive(project_path, project_name)

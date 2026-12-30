@@ -24,7 +24,9 @@ import hashlib
 import os
 import re
 import subprocess
+import time
 
+from . import pq
 from .config import config
 
 MODES = ("none", "pin4", "pin8", "password")
@@ -99,10 +101,12 @@ def disable(project_path: str):
 # --------------------------------------------------------------------------- #
 # rclone crypt remote
 # --------------------------------------------------------------------------- #
-def _rclone(args, timeout=120, check_rc=True):
+def _rclone(args, timeout=120, check_rc=True, env=None, stdin=None):
     try:
         proc = subprocess.run(["rclone"] + args, capture_output=True,
-                              text=True, timeout=timeout)
+                              text=True, timeout=timeout,
+                              env=pq.go_env(env),
+                              input=stdin)
     except FileNotFoundError:
         raise CryptoError("rclone-missing")
     except subprocess.TimeoutExpired:
@@ -114,97 +118,133 @@ def _rclone(args, timeout=120, check_rc=True):
 
 
 def obscure(secret: str) -> str:
-    """rclone stores passwords lightly obfuscated; this is its own encoder."""
-    return _rclone(["obscure", secret], timeout=30).strip()
+    """rclone stores passwords lightly obfuscated; this is its own encoder.
+    The password goes in on standard input — on the command line any user
+    of the machine could read it from the process list."""
+    return _rclone(["obscure", "-"], timeout=30, stdin=secret).strip()
 
 
 def crypt_remote(project_name: str) -> str:
-    return f"petacore-crypt-{slug(project_name)}"
+    # rclone finds a remote defined in the environment by its upper-cased
+    # name, and an environment variable cannot hold a dash.
+    return "petacore_crypt_" + slug(project_name).replace("-", "_")
 
 
-def ensure_crypt_remote(project_name: str, secret: str) -> str:
-    """(Re)create the crypt remote for this project. It wraps the project's
-    own folder inside 'Petacomm Petacore™', and encrypts file *and* directory
-    names so the Drive listing reveals nothing."""
+# Where an encrypted upload keeps what it replaced: inside the project's own
+# encrypted folder, so the backups are as unreadable as the project. rclone
+# allows a backup folder inside the destination only when a filter keeps
+# the sync away from it, hence the matching exclude.
+CRYPT_BACKUPS = ".petacore-backups"
+
+
+def _crypt_env(project_name: str, secret: str):
+    """The crypt layer for this project, described in the environment of the
+    one rclone process that needs it. Nothing is written to rclone.conf and
+    nothing appears on a command line; the environment of a process is
+    readable by its owner only."""
     from . import gdrive
-    name = crypt_remote(project_name)
-    target = f"{gdrive.REMOTE}:{gdrive.DRIVE_FOLDER}/{project_name}"
-    obscured = obscure(secret)
-
-    _rclone(["config", "delete", name], timeout=30, check_rc=False)
-    _rclone([
-        "config", "create", name, "crypt",
-        "remote", target,
-        "password", obscured,
-        "filename_encryption", "standard",
-        "directory_name_encryption", "true",
-        "--non-interactive",
-    ], timeout=60)
-    return name
+    name = crypt_remote(project_name).upper()
+    env = dict(os.environ)
+    env.update({
+        f"RCLONE_CONFIG_{name}_TYPE": "crypt",
+        f"RCLONE_CONFIG_{name}_REMOTE": gdrive.project_root(project_name),
+        f"RCLONE_CONFIG_{name}_PASSWORD": obscure(secret),
+        # file *and* directory names are encrypted, so the Drive listing
+        # reveals nothing about the project
+        f"RCLONE_CONFIG_{name}_FILENAME_ENCRYPTION": "standard",
+        f"RCLONE_CONFIG_{name}_DIRECTORY_NAME_ENCRYPTION": "true",
+    })
+    return env
 
 
 def forget_crypt_remote(project_name: str):
-    _rclone(["config", "delete", crypt_remote(project_name)],
-            timeout=30, check_rc=False)
+    """Older versions wrote the crypt layer into rclone.conf for the length
+    of a transfer; remove one a crash may have left behind."""
+    old = f"petacore-crypt-{slug(project_name)}"
+    _rclone(["config", "delete", old], timeout=30, check_rc=False)
+
+
+def _filters():
+    from . import gdrive
+    args = ["--exclude", f"/{CRYPT_BACKUPS}/**"]
+    for pattern in gdrive.EXCLUDES:
+        args += ["--exclude", pattern]
+    return args
 
 
 # --------------------------------------------------------------------------- #
 # Encrypted transfer
 # --------------------------------------------------------------------------- #
+def can_open(project_name: str, secret: str) -> bool:
+    """True when the password really decrypts the project on Drive."""
+    env = _crypt_env(project_name, secret)
+    try:
+        _rclone(["lsjson", f"{crypt_remote(project_name)}:",
+                 "--max-depth", "1"], timeout=120, env=env)
+        return True
+    except CryptoError:
+        return False
+
+
 def push(project_path: str, project_name: str, secret: str, progress=None):
     """Upload the project to Drive through the crypt layer.
 
     The local folder is untouched; only the copy in Drive is encrypted.
+    Whatever the upload replaces or removes on Drive is kept, encrypted, in
+    the project's own backups folder, and Drive notes that this computer
+    sent the latest copy — the same as an ordinary upload.
     """
     from . import gdrive
-    remote = ensure_crypt_remote(project_name, secret)
-    args = ["sync", project_path, f"{remote}:", "--create-empty-src-dirs"]
-    for pattern in gdrive.EXCLUDES:
-        args += ["--exclude", pattern]
-    try:
-        if progress is None:
-            _rclone(args, timeout=3600)
-        else:
-            _stream(args, progress)
-    finally:
-        # The remote holds the password, so it is not left lying around.
-        forget_crypt_remote(project_name)
+    gdrive.ensure_folder()
+    forget_crypt_remote(project_name)
+    remote = crypt_remote(project_name)
+    env = _crypt_env(project_name, secret)
+    backup = f"{remote}:{CRYPT_BACKUPS}/{gdrive._stamp()} · {gdrive._host()}"
+    args = ["sync", project_path, f"{remote}:", "--create-empty-src-dirs",
+            "--backup-dir", backup] + _filters()
+    if progress is None:
+        _rclone(args, timeout=3600, env=env)
+    else:
+        _stream(args, progress, env=env)
+    gdrive._after_transfer(project_path, project_name, sent=True)
     return f"{gdrive.DRIVE_FOLDER}/{project_name}"
 
 
 def pull(project_path: str, project_name: str, secret: str, progress=None):
     """Download and decrypt into a local folder — what lands on disk is
-    plain, readable source, never an encrypted blob."""
-    remote = ensure_crypt_remote(project_name, secret)
+    plain, readable source, never an encrypted blob. As with an ordinary
+    pull, whatever it replaces or removes here goes into this computer's
+    backups first, and .git and the other excluded folders stay as they
+    are."""
+    from . import gdrive
+    gdrive.ensure_folder()
+    forget_crypt_remote(project_name)
+    state = gdrive.remote_state(project_name)
+    env = _crypt_env(project_name, secret)
+    backup = os.path.join(gdrive._local_backups(project_path),
+                          gdrive._stamp())
     os.makedirs(project_path, exist_ok=True)
-    args = ["sync", f"{remote}:", project_path, "--create-empty-src-dirs"]
-    try:
-        if progress is None:
-            _rclone(args, timeout=3600)
-        else:
-            _stream(args, progress)
-    finally:
-        forget_crypt_remote(project_name)
-    return project_path
+    args = ["sync", f"{crypt_remote(project_name)}:", project_path,
+            "--create-empty-src-dirs", "--backup-dir", backup] + _filters()
+    if progress is None:
+        _rclone(args, timeout=3600, env=env)
+    else:
+        _stream(args, progress, env=env)
+    if os.path.isdir(backup):
+        gdrive._write_sidecar(backup, {
+            "kind": "pull", "from": (state or {}).get("host", ""),
+            "time": time.time()})
+    gdrive._after_transfer(project_path, project_name, sent=False,
+                           state=state)
+    return state or {}
 
 
-def can_open(project_name: str, secret: str) -> bool:
-    """True when the password really decrypts the project on Drive."""
-    remote = ensure_crypt_remote(project_name, secret)
-    try:
-        _rclone(["lsjson", f"{remote}:", "--max-depth", "1"], timeout=120)
-        return True
-    except CryptoError:
-        return False
-    finally:
-        forget_crypt_remote(project_name)
-
-
-def _stream(args, progress):
+def _stream(args, progress, env=None):
     args = list(args) + ["--stats", "500ms", "--stats-one-line", "-v"]
     try:
         proc = subprocess.Popen(["rclone"] + args, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.PIPE, text=True)
+                                stderr=subprocess.PIPE, text=True,
+                                env=pq.go_env(env))
     except FileNotFoundError:
         raise CryptoError("rclone-missing")
     tail = []

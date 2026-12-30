@@ -100,6 +100,29 @@ class SandboxSession:
             "--proc", "/proc",
             "--tmpfs", "/tmp",                     # throwaway /tmp
             "--tmpfs", os.path.expanduser("~"),    # throwaway home
+        ]
+        # The runtime folder (/run/user/<uid>) holds the session bus, the
+        # systemd user manager, the keyring, the gpg and ssh agents and
+        # Petacore's own SSH connection. Read-only does not help: a socket
+        # can still be connected to, and the network switch only covers
+        # the network. Anything run in here could start a program outside
+        # the jail or ask the keyring for the GitHub token, so the whole
+        # folder is replaced by an empty one and only the display socket
+        # is put back.
+        runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+        argv += ["--tmpfs", "/run/user"]
+        # A runtime folder somewhere else is masked the same way — unless
+        # it is not a real folder path, since a tmpfs over / would hide
+        # the whole system.
+        if (os.path.isabs(runtime) and os.path.realpath(runtime) != "/"
+                and not runtime.startswith("/run/user/")):
+            argv += ["--tmpfs", runtime]
+        wayland = os.environ.get("WAYLAND_DISPLAY", "")
+        if wayland and "/" not in wayland:
+            display = os.path.join(runtime, wayland)
+            if os.path.exists(display):
+                argv += ["--ro-bind", display, display]
+        argv += [
             "--bind", self.dir, self.dir,          # only writable place
             "--unshare-pid",
             "--unshare-uts",

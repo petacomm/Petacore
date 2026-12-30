@@ -3,16 +3,20 @@ GitHub login, and application preferences."""
 
 import os
 import threading
+import time
 
 import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
+from . import gtkplain  # noqa: E402,F401 - plain text everywhere
 
-from . import github, gitops  # noqa: E402
+from . import github, gitops, pq  # noqa: E402
+from .gdrive import describe_error as drive_error_text  # noqa: E402
 from .config import config  # noqa: E402
-from .i18n import LANGUAGES, translator as _  # noqa: E402
+from .i18n import (LANGUAGES, apply_direction, ltr,  # noqa: E402
+                   translator as _)
 from .util import human_size, run_async  # noqa: E402
 
 
@@ -123,6 +127,7 @@ class LanguageDialog(Adw.Window):
         config.set("language", code)
         config.set("first_run", False)
         _.set_language(code)
+        apply_direction(code)
         self.close()
         self._on_done()
 
@@ -757,6 +762,21 @@ class PublishDialog(Adw.Window):
         self.connect_btn.connect("clicked", lambda *a: self._sign_in())
         self.account_row.add_suffix(self.connect_btn)
         account.add(self.account_row)
+        # GitHub's https servers know no post-quantum key exchange yet. The
+        # row appears once a connection has shown it, and stays readable
+        # while publishing, which the main window's message would not be.
+        self.pq_row = Adw.ActionRow(title=_("pq_weak", s="GitHub"),
+                                    title_lines=3, activatable=False,
+                                    visible=pq.seen.get("GitHub") is False)
+        self.pq_row.add_prefix(Gtk.Image(
+            icon_name="dialog-information-symbolic"))
+        account.add(self.pq_row)
+
+        def weak(service):
+            if service == "GitHub":
+                GLib.idle_add(lambda: self.pq_row.set_visible(True))
+        pq.listen(weak)
+        self.connect("close-request", lambda *a: pq.unlisten(weak))
         page.add(account)
 
         try:
@@ -894,7 +914,8 @@ class PublishDialog(Adw.Window):
         group = None
         for item in options:
             text = self._pub.title(*item)
-            chip = Gtk.ToggleButton(label=text, css_classes=["pc-pub-chip"])
+            chip = Gtk.ToggleButton(label=ltr(text),
+                                    css_classes=["pc-pub-chip"])
             if group is None:
                 group = chip
             else:
@@ -1116,8 +1137,11 @@ class BackupsWindow(Adw.Window):
         from . import gdrive
         self.stack.set_visible_child_name("loading")
         project = self._project
+        from . import ncsync
+        drive = ncsync.provider() == "gdrive"
         run_async(lambda: gdrive.list_backups(project["path"],
-                                              project["name"]),
+                                              project["name"],
+                                              include_drive=drive),
                   self._show)
 
     def _show(self, backups, error):
@@ -1164,7 +1188,7 @@ class BackupsWindow(Adw.Window):
         put_back.connect("clicked", lambda *a: self._ask(backup, None))
         row.add_suffix(put_back)
         for rel, fsize in backup["files"][:200]:
-            file_row = Adw.ActionRow(title=GLib.markup_escape_text(rel),
+            file_row = Adw.ActionRow(title=rel,
                                      subtitle=human_size(fsize))
             one = Gtk.Button(icon_name="edit-undo-symbolic",
                              tooltip_text=_("backup_restore"),
@@ -1193,7 +1217,7 @@ class BackupsWindow(Adw.Window):
 
         def done(count, error):
             if error:
-                self._window.toast(f"{_('drive_failed')}: {error}")
+                self._window.toast(drive_error_text(error))
                 return
             self._window.toast(_("backup_restored", n=count))
             if hasattr(self._window, "refresh_pages"):
@@ -1611,18 +1635,20 @@ class PreferencesDialog(Adw.PreferencesWindow):
             "notify::active",
             lambda r, _p: config.set("esc_confirm", r.get_active()))
         general.add(self.esc_row)
-        page.add(general)
 
-        # -- Interface (GNOME ⇄ KDE Plasma) ------------------------------------
-        ui_group = Adw.PreferencesGroup(title=_("interface_group"))
-        ui_row = Adw.ActionRow(title=_("ui_variant"), subtitle=_("ui_gnome"))
-        ui_row.add_prefix(Gtk.Image(icon_name="preferences-desktop-theme-symbolic"))
-        switch_btn = Gtk.Button(label=f'{_("switch_ui")} \u2192 {_("ui_kde")}',
-                                valign=Gtk.Align.CENTER)
-        switch_btn.connect("clicked", lambda *a: self._switch_ui("kde"))
-        ui_row.add_suffix(switch_btn)
-        ui_group.add(ui_row)
-        page.add(ui_group)
+        # the one-time installation notice — once sent, it stays sent
+        hb_status = (_("hb_sent") if config.get("heartbeat_sent")
+                     else _("hb_pending"))
+        self.hb_row = Adw.SwitchRow(
+            title=_("hb_setting"),
+            subtitle=_("hb_hint") + "  ·  " + hb_status, subtitle_lines=4,
+            active=config.get("heartbeat_enabled"),
+            sensitive=not config.get("heartbeat_sent"))
+        self.hb_row.connect(
+            "notify::active",
+            lambda r, _p: config.set("heartbeat_enabled", r.get_active()))
+        general.add(self.hb_row)
+        page.add(general)
 
         # -- Autosave ---------------------------------------------------------
         autosave = Adw.PreferencesGroup(title=_("autosave"))
@@ -1667,7 +1693,109 @@ class PreferencesDialog(Adw.PreferencesWindow):
         gh.add(self.cid_row)
         page.add(gh)
 
-        # -- Google Drive -------------------------------------------------------
+        # -- Where projects go: Google Drive or Nextcloud ----------------------
+        # The choice made in the setup. The rows below it are Drive's or
+        # Nextcloud's, never both: only one place keeps the projects.
+        from . import ncsync
+        self.page = page
+        target = Adw.PreferencesGroup()
+        self.target_row = Adw.ComboRow(
+            title=_("backup_target"), subtitle=_("backup_target_hint"),
+            subtitle_lines=3,
+            model=Gtk.StringList.new([_("gdrive"), "Nextcloud"]))
+        self.target_row.add_prefix(Gtk.Image(icon_name="folder-remote-symbolic"))
+        self.target_row.set_selected(
+            1 if ncsync.provider() == "nextcloud" else 0)
+        self.target_row.connect("notify::selected", self._on_target)
+        target.add(self.target_row)
+        page.add(target)
+        self._target_groups = []
+        self._build_target()
+
+        self.add(page)
+
+    def _on_language(self, row, _pspec):
+        code = LANGUAGES[row.get_selected()][0]
+        if code == config.get("language"):
+            return
+        config.set("language", code)
+        _.set_language(code)
+        apply_direction(code)
+        self.set_title(_("settings"))
+
+        # Some widgets are built once and keep their original labels, so the
+        # only way to translate everything is to start the app again.
+        dialog = Adw.MessageDialog(transient_for=self,
+                                   heading=_("lang_restart_q"),
+                                   body=_("lang_restart_detail"))
+        dialog.add_response("later", _("restart_later"))
+        dialog.add_response("restart", _("restart_now"))
+        dialog.set_response_appearance("restart",
+                                       Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("restart")
+
+        def responded(_d, response):
+            if response == "restart":
+                from . import launcher
+                if not launcher.relaunch_current() and self._parent:
+                    self._parent.toast(_("restart_failed"))
+
+        dialog.connect("response", responded)
+        dialog.present()
+
+    def _on_theme(self, row, _pspec):
+        theme = THEMES[row.get_selected()]
+        config.set("theme", theme)
+
+        def apply_scheme():
+            Adw.StyleManager.get_default().set_color_scheme({
+                "system": Adw.ColorScheme.DEFAULT,
+                "light": Adw.ColorScheme.FORCE_LIGHT,
+                "dark": Adw.ColorScheme.FORCE_DARK,
+            }[theme])
+
+        if self._parent and hasattr(self._parent, "animate_theme_change"):
+            self._parent.animate_theme_change(apply_scheme)
+        else:
+            apply_scheme()
+
+    def _on_autosave(self, row, _pspec):
+        config.set("autosave_enabled", row.get_active())
+        if self._parent:
+            self._parent.restart_autosave()
+
+    def _on_interval(self, row, _pspec):
+        config.set("autosave_minutes", int(row.get_value()))
+        if self._parent:
+            self._parent.restart_autosave()
+
+    def _build_target(self):
+        """The rows of whichever place was chosen, built again in place."""
+        from . import ncsync
+        for group in self._target_groups:
+            self.page.remove(group)
+        if ncsync.provider() == "nextcloud":
+            self._nc = NextcloudSettings(self, self._parent,
+                                         self._build_target)
+            self._target_groups = [self._nc.connection_group(),
+                                   self._nc.sync_group()]
+        else:
+            self._target_groups = [self._drive_group()]
+        for group in self._target_groups:
+            self.page.add(group)
+
+    def _on_target(self, row, _pspec):
+        choice = "nextcloud" if row.get_selected() == 1 else "gdrive"
+        if choice == config.get("backup_provider"):
+            return
+        config.set("backup_provider", choice)
+        self._build_target()
+        if hasattr(self._parent, "update_sync_button"):
+            self._parent.update_sync_button()
+        if hasattr(self._parent, "restart_autopull"):
+            self._parent.restart_autopull(first_delay=2)
+
+    def _drive_group(self):
         from . import gdrive
         gd = Adw.PreferencesGroup(title=_("gdrive"),
                                   description=_("gdrive_hint"))
@@ -1743,66 +1871,9 @@ class PreferencesDialog(Adw.PreferencesWindow):
                             and BackupsWindow(self, config.active_project())
                             .present())
         gd.add(backups_row)
-        page.add(gd)
-
         if is_conn:
             self._refresh_gdrive_email()
-
-        self.add(page)
-
-    def _on_language(self, row, _pspec):
-        code = LANGUAGES[row.get_selected()][0]
-        if code == config.get("language"):
-            return
-        config.set("language", code)
-        _.set_language(code)
-        self.set_title(_("settings"))
-
-        # Some widgets are built once and keep their original labels, so the
-        # only way to translate everything is to start the app again.
-        dialog = Adw.MessageDialog(transient_for=self,
-                                   heading=_("lang_restart_q"),
-                                   body=_("lang_restart_detail"))
-        dialog.add_response("later", _("restart_later"))
-        dialog.add_response("restart", _("restart_now"))
-        dialog.set_response_appearance("restart",
-                                       Adw.ResponseAppearance.SUGGESTED)
-        dialog.set_default_response("restart")
-
-        def responded(_d, response):
-            if response == "restart":
-                from . import launcher
-                if not launcher.relaunch_current() and self._parent:
-                    self._parent.toast(_("restart_failed"))
-
-        dialog.connect("response", responded)
-        dialog.present()
-
-    def _on_theme(self, row, _pspec):
-        theme = THEMES[row.get_selected()]
-        config.set("theme", theme)
-
-        def apply_scheme():
-            Adw.StyleManager.get_default().set_color_scheme({
-                "system": Adw.ColorScheme.DEFAULT,
-                "light": Adw.ColorScheme.FORCE_LIGHT,
-                "dark": Adw.ColorScheme.FORCE_DARK,
-            }[theme])
-
-        if self._parent and hasattr(self._parent, "animate_theme_change"):
-            self._parent.animate_theme_change(apply_scheme)
-        else:
-            apply_scheme()
-
-    def _on_autosave(self, row, _pspec):
-        config.set("autosave_enabled", row.get_active())
-        if self._parent:
-            self._parent.restart_autosave()
-
-    def _on_interval(self, row, _pspec):
-        config.set("autosave_minutes", int(row.get_value()))
-        if self._parent:
-            self._parent.restart_autosave()
+        return gd
 
     def _on_gdrive(self, _btn):
         from . import gdrive
@@ -1855,78 +1926,6 @@ class PreferencesDialog(Adw.PreferencesWindow):
             self.gd_row.set_subtitle(cached)
         run_async(gdrive.account_email, got)
 
-    def _switch_ui(self, target):
-        from . import launcher
-        available = (launcher.qt_available() if target == "kde"
-                    else launcher.gtk_available())
-        ui_label = _("ui_kde") if target == "kde" else _("ui_gnome")
-        if not available:
-            self._offer_install(target, ui_label)
-            return
-        self._confirm_switch(target, ui_label)
-
-    def _offer_install(self, target, ui_label):
-        from . import launcher
-        cmd = launcher.KDE_INSTALL_CMD if target == "kde" \
-            else launcher.GNOME_INSTALL_CMD
-        packages = (launcher.KDE_PACKAGES if target == "kde"
-                   else launcher.GNOME_PACKAGES)
-
-        dialog = Adw.MessageDialog(transient_for=self, heading=ui_label,
-                                   body=_("ui_missing", ui=ui_label, cmd=cmd))
-        dialog.add_response("cancel", _("cancel"))
-        if launcher.pkexec_available():
-            dialog.add_response("install", _("install_now"))
-            dialog.set_response_appearance(
-                "install", Adw.ResponseAppearance.SUGGESTED)
-
-        def responded(_d, response):
-            if response == "install":
-                self._run_install(target, ui_label, packages)
-
-        dialog.connect("response", responded)
-        dialog.present()
-
-    def _run_install(self, target, ui_label, packages):
-        from . import launcher
-        if self._parent:
-            self._parent.toast(_("installing_pkgs", ui=ui_label))
-
-        def done(result, _err):
-            ok, output = result
-            if ok:
-                if self._parent:
-                    self._parent.toast(_("install_done", ui=ui_label))
-                self._confirm_switch(target, ui_label)
-            else:
-                cmd = (launcher.KDE_INSTALL_CMD if target == "kde"
-                      else launcher.GNOME_INSTALL_CMD)
-                info = Adw.MessageDialog(
-                    transient_for=self, heading=ui_label,
-                    body=_("install_failed_ui", cmd=cmd) + f"\n\n{output}")
-                info.add_response("ok", _("close"))
-                info.present()
-
-        run_async(lambda: launcher.install_packages(packages), done)
-
-    def _confirm_switch(self, target, ui_label):
-        from . import launcher
-        dialog = Adw.MessageDialog(
-            transient_for=self,
-            heading=_("switch_ui_q", ui=ui_label),
-            body=_("switch_ui_detail", ui=ui_label))
-        dialog.add_response("cancel", _("cancel"))
-        dialog.add_response("switch", _("switch_ui"))
-        dialog.set_response_appearance("switch",
-                                       Adw.ResponseAppearance.SUGGESTED)
-
-        def responded(_d, response):
-            if response == "switch":
-                launcher.relaunch_as(target)
-
-        dialog.connect("response", responded)
-        dialog.present()
-
     def _on_github(self, _btn):
         if config.get("github_user"):
             config.set("github_token", "")
@@ -1969,8 +1968,8 @@ class SetupWizard(Adw.Window):
                                      allow_scroll_wheel=False,
                                      allow_long_swipes=False)
         for builder in (self._page_welcome, self._page_github,
-                        self._page_drive, self._page_drive_projects,
-                        self._page_features,
+                        self._page_destination, self._page_drive,
+                        self._page_drive_projects, self._page_features,
                         self._page_project):
             self.carousel.append(builder())
         root.append(self.carousel)
@@ -2039,12 +2038,23 @@ class SetupWizard(Adw.Window):
             if code != config.get("language"):
                 config.set("language", code)
                 _.set_language(code)
+                apply_direction(code)
                 self.close()
                 SetupWizard(self._parent, self._on_done).present()
 
         drop.connect("notify::selected", lang_changed)
+        hb = Gtk.CheckButton(label=_("hb_setting"), halign=Gtk.Align.CENTER,
+                             active=config.get("heartbeat_enabled"),
+                             margin_top=10)
+        hb.connect("toggled", lambda b: config.set("heartbeat_enabled",
+                                                   b.get_active()))
+        hb_hint = Gtk.Label(label=_("hb_hint"), wrap=True,
+                            justify=Gtk.Justification.CENTER,
+                            max_width_chars=60,
+                            css_classes=["dim-label", "caption"])
         return self._card(logo, self._title(_("welcome_title")),
-                          self._body(_("setup_welcome_body")), drop)
+                          self._body(_("setup_welcome_body")), drop,
+                          hb, hb_hint)
 
     def _page_github(self):
         icon = brand_image("github", 64,
@@ -2066,7 +2076,96 @@ class SetupWizard(Adw.Window):
     def _gh_login(self, _btn):
         GitHubLoginDialog(self, on_done=self._refresh_gh).present()
 
+    def _page_destination(self):
+        """Google Drive or Nextcloud: the one place projects go. Everything
+        after this page — signing in, the projects found there, and later
+        Settings and the header button — follows the choice."""
+        from . import ncsync
+        choices = Gtk.Box(spacing=14, homogeneous=True,
+                          halign=Gtk.Align.CENTER, margin_top=8)
+        first = None
+        for key, logo, title, hint in (
+                ("gdrive", "gdrive", _("gdrive"), _("dest_gdrive_hint")),
+                ("nextcloud", "nextcloud", "Nextcloud", _("dest_nc_hint"))):
+            inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
+                            margin_top=14, margin_bottom=14,
+                            margin_start=10, margin_end=10)
+            inner.append(brand_image(logo, 48,
+                                     fallback_icon="folder-remote-symbolic"))
+            inner.append(Gtk.Label(label=title, css_classes=["heading"]))
+            inner.append(Gtk.Label(label=hint, wrap=True, max_width_chars=22,
+                                   justify=Gtk.Justification.CENTER,
+                                   css_classes=["dim-label", "caption"]))
+            button = Gtk.ToggleButton(child=inner, width_request=210,
+                                      css_classes=["card"])
+            if first is None:
+                first = button
+            else:
+                button.set_group(first)
+            button.set_active(ncsync.provider() == key)
+            button.connect("toggled", lambda b, k=key: b.get_active()
+                           and self._choose(k))
+            choices.append(button)
+        return self._card(self._title(_("setup_dest_title")),
+                          self._body(_("setup_dest_body")), choices)
+
+    def _choose(self, key):
+        config.set("backup_provider", key)
+        self.connect_stack.set_visible_child_name(key)
+        if hasattr(self._parent, "update_sync_button"):
+            self._parent.update_sync_button()
+
     def _page_drive(self):
+        """The second half of the choice: connect Google Drive, or set up
+        Nextcloud. Both live on one page and the choice picks which shows."""
+        from . import ncsync
+        self.connect_stack = Gtk.Stack(
+            transition_type=Gtk.StackTransitionType.CROSSFADE, vexpand=True)
+        self.connect_stack.add_named(self._drive_card(), "gdrive")
+        self.nc_holder = Adw.Bin()
+        self._nc_card()
+        self.connect_stack.add_named(self.nc_holder, "nextcloud")
+        self.connect_stack.set_visible_child_name(ncsync.provider())
+        return self.connect_stack
+
+    def _nc_card(self):
+        from . import nextcloud
+        settings = NextcloudSettings(self, self._parent, self._nc_card)
+        rows = Gtk.ListBox(css_classes=["boxed-list"],
+                           selection_mode=Gtk.SelectionMode.NONE)
+        cert = settings.certificate_row()
+        rows.append(cert)
+        acct = nextcloud.account()
+        account = Adw.ActionRow(
+            title=_("nc_account"),
+            subtitle=(_("nc_account_is", user=acct["user"],
+                        server=acct["server"].split("://", 1)[-1])
+                      if acct["signed_in"] else _("nc_account_none")))
+        account.add_prefix(Gtk.Image(icon_name="avatar-default-symbolic"))
+        sign = Gtk.Button(
+            label=_("nc_sign_out") if acct["signed_in"] else _("nc_sign_in"),
+            valign=Gtk.Align.CENTER,
+            css_classes=[] if acct["signed_in"] else ["suggested-action"])
+        sign.connect("clicked", lambda *a: settings.sign_out()
+                     if acct["signed_in"] else settings.sign_in())
+        account.add_suffix(sign)
+        rows.append(account)
+        rows.append(settings.password_row())
+        scroller = Gtk.ScrolledWindow(
+            child=rows, vexpand=True, propagate_natural_height=True,
+            hscrollbar_policy=Gtk.PolicyType.NEVER, max_content_height=300)
+        status = Gtk.Label(wrap=True, css_classes=["success"],
+                           justify=Gtk.Justification.CENTER)
+        if nextcloud.ready():
+            status.set_text(_("setup_nc_ready", user=acct["user"],
+                              server=acct["server"].split("://", 1)[-1]))
+        self.nc_holder.set_child(self._card(
+            brand_image("nextcloud", 48,
+                        fallback_icon="folder-remote-symbolic"),
+            self._title(_("setup_nc_title")),
+            self._body(_("setup_nc_body")), scroller, status))
+
+    def _drive_card(self):
         icon = brand_image("gdrive", 64,
                            fallback_icon="folder-remote-symbolic")
         self.gd_status = Gtk.Label(css_classes=["success"], wrap=True)
@@ -2103,7 +2202,8 @@ class SetupWizard(Adw.Window):
         run_async(gdrive.connect, done)
 
     def _page_drive_projects(self):
-        """Explicit step: 'We found X and Y in your Drive — fetch them?'"""
+        """Explicit step: 'We found X and Y in your Drive — fetch them?'
+        (or on Nextcloud, when that is the place chosen)."""
         self.found_label = Gtk.Label(wrap=True,
                                      justify=Gtk.Justification.CENTER,
                                      css_classes=["dim-label"])
@@ -2123,43 +2223,56 @@ class SetupWizard(Adw.Window):
         refresh.connect("clicked", lambda *a: self._scan_drive())
         holder.append(refresh)
         GLib.idle_add(self._scan_drive)
-        return self._card(self._title(_("drive_import")), holder)
+        self.found_title = self._title(_("drive_import"))
+        return self._card(self.found_title, holder)
 
     def _scan_drive(self):
-        from . import gdrive
+        from . import gdrive, ncsync
         from .util import run_async as _ra
-        if not gdrive.connected():
-            self.found_label.set_text(_("not_logged_in"))
+        on_nc = ncsync.provider() == "nextcloud"
+        self.found_title.set_text(_("nc_import_from") if on_nc
+                                  else _("drive_import"))
+        self.found_list.set_text("")
+        if not (ncsync.active() if on_nc else gdrive.connected()):
+            self.found_label.set_text(_("nc_need_setup") if on_nc
+                                      else _("not_logged_in"))
             self.found_btn.set_sensitive(False)
             return False
         self.found_label.set_text("…")
+        none_new = _("nc_no_new") if on_nc else _("no_new_drive")
 
         def done(names, error):
             if error or not names:
-                self.found_label.set_text(_("no_new_drive"))
+                self.found_label.set_text(none_new)
                 self.found_btn.set_sensitive(False)
                 return
             existing = {p["name"].lower() for p in config.get("projects")}
             new = [n for n in names if n.lower() not in existing]
             if not new:
-                self.found_label.set_text(_("no_new_drive"))
+                self.found_label.set_text(none_new)
                 self.found_btn.set_sensitive(False)
                 return
             self._new_projects = new
-            self.found_label.set_text(_("drive_found", n=len(new)) + "\n"
-                                      + _("drive_import_body"))
+            found = (_("nc_found", n=len(new)) if on_nc
+                     else _("drive_found", n=len(new)))
+            self.found_label.set_text(found + "\n" + _("drive_import_body"))
             self.found_list.set_text("\u2022 " + "\n\u2022 ".join(new[:12]))
             self.found_btn.set_sensitive(True)
 
-        _ra(gdrive.list_remote_projects, done)
+        _ra(ncsync.list_remote_projects if on_nc
+            else gdrive.list_remote_projects, done)
         return False
 
     def _do_drive_import(self, _btn):
+        from . import ncsync
         names = getattr(self, "_new_projects", [])
         if names and self._parent:
             self.found_btn.set_sensitive(False)
             self.found_label.set_text(_("drive_syncing"))
-            self._parent._import_projects(names)
+            if ncsync.provider() == "nextcloud":
+                self._parent._import_nc_projects(names)
+            else:
+                self._parent._import_projects(names)
 
     def _page_features(self):
         rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -2210,7 +2323,9 @@ class SetupWizard(Adw.Window):
         index = round(index) if not isinstance(index, int) else index
         last = index >= carousel.get_n_pages() - 1
         self.back_btn.set_visible(index > 0)
-        self.skip_btn.set_visible(index in (1, 2))
+        self.skip_btn.set_visible(index in (1, 3))
+        if index == 4:
+            self._scan_drive()          # the place may have changed
         self.next_btn.set_label(_("finish") if last else _("next"))
 
     def _finish(self, *_a):
@@ -2218,3 +2333,970 @@ class SetupWizard(Adw.Window):
         self._on_done()
         self.destroy()
         return False
+
+
+# --------------------------------------------------------------------------- #
+# Nextcloud
+# --------------------------------------------------------------------------- #
+def say(widget, text):
+    """A toast on whatever window is in front: the main window, the
+    Settings window (which has its own toasts), or the window behind a
+    dialog that has none, such as the setup."""
+    while widget is not None:
+        if hasattr(widget, "toast"):
+            widget.toast(text)
+            return
+        if isinstance(widget, Adw.PreferencesWindow):
+            widget.add_toast(Adw.Toast(title=text, timeout=4))
+            return
+        widget = widget.get_transient_for() \
+            if hasattr(widget, "get_transient_for") else None
+
+
+def ask_fields(parent, heading, body, fields, ok_label, on_ok,
+               match=False):
+    """A small question with one or more entries, handed to `on_ok` as a
+    list of strings. `fields` is [(label, secret, initial)]. With `match`,
+    the first two entries must agree (a new password typed twice).
+
+    What is typed stays in the entries only until the answer is read; the
+    entries are emptied straight after, so a password does not linger in
+    a widget the window keeps alive."""
+    dialog = Adw.MessageDialog(transient_for=parent, heading=heading,
+                               body=body)
+    box = Gtk.ListBox(css_classes=["boxed-list"],
+                      selection_mode=Gtk.SelectionMode.NONE)
+    entries = []
+    for label, secret, initial in fields:
+        row = (Adw.PasswordEntryRow(title=label) if secret
+               else Adw.EntryRow(title=label))
+        if initial:
+            row.set_text(initial)
+        box.append(row)
+        entries.append(row)
+    dialog.set_extra_child(box)
+    dialog.add_response("cancel", _("cancel"))
+    dialog.add_response("ok", ok_label)
+    dialog.set_response_appearance("ok", Adw.ResponseAppearance.SUGGESTED)
+    dialog.set_default_response("ok")
+    if entries:
+        entries[-1].connect("entry-activated",
+                            lambda *a: dialog.response("ok"))
+
+    def responded(_d, response):
+        values = [row.get_text() for row in entries]
+        for row in entries:
+            row.set_text("")
+        if response != "ok":
+            return
+        if match and len(values) > 1 and values[0] != values[1]:
+            say(parent, _("nc_password_mismatch"))
+            return
+        on_ok(values)
+
+    dialog.connect("response", responded)
+    dialog.present()
+    return dialog
+
+
+class NextcloudSignInDialog(Adw.Window):
+    """Signing in to Nextcloud: an app password typed in, or one fetched
+    through the browser with Login Flow v2.
+
+    Either way it is tried against the server before it is kept, so a
+    mistyped password is caught here and not in the middle of a backup.
+    It goes to the keyring; this dialog never writes it anywhere else.
+    """
+
+    def __init__(self, parent, on_done=None):
+        from . import nextcloud
+        super().__init__(transient_for=parent, modal=True,
+                         default_width=520, default_height=600,
+                         title=_("nc_sign_in").rstrip("…"))
+        self.nc = nextcloud
+        self.parent_window = parent
+        self._on_done = on_done or (lambda: None)
+        self._cancel = threading.Event()
+        self.connect("close-request", lambda *a: self._cancel.set() or False)
+
+        view = Adw.ToolbarView()
+        view.add_top_bar(Adw.HeaderBar())
+        page = Adw.PreferencesPage()
+        acct = nextcloud.account()
+
+        group = Adw.PreferencesGroup(description=_("nc_app_password_hint"))
+        self.server = Adw.EntryRow(title=_("nc_server"))
+        self.server.set_text(acct["server"])
+        group.add(self.server)
+        self.user = Adw.EntryRow(title=_("nc_user"))
+        self.user.set_text(acct["user"])
+        group.add(self.user)
+        self.password = Adw.PasswordEntryRow(title=_("nc_app_password"))
+        self.password.connect("entry-activated", lambda *a: self._typed())
+        group.add(self.password)
+        self.go = Gtk.Button(label=_("nc_sign_in").rstrip("…"),
+                             halign=Gtk.Align.CENTER, margin_top=14,
+                             css_classes=["suggested-action", "pill"])
+        self.go.connect("clicked", lambda *a: self._typed())
+        group.add(self.go)
+        page.add(group)
+
+        browser = Adw.PreferencesGroup(title=_("nc_browser_login"),
+                                       description=_("nc_browser_hint"))
+        self.browse = Gtk.Button(label=_("nc_browser_login"),
+                                 halign=Gtk.Align.CENTER,
+                                 css_classes=["pill"])
+        self.browse.connect("clicked", lambda *a: self._browser())
+        browser.add(self.browse)
+        self.waiting = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER,
+                               margin_top=10, visible=False)
+        self.waiting.append(Gtk.Spinner(spinning=True))
+        self.waiting.append(Gtk.Label(label=_("nc_waiting_browser"),
+                                      css_classes=["dim-label"]))
+        browser.add(self.waiting)
+        page.add(browser)
+
+        self.status = Gtk.Label(wrap=True, css_classes=["error"],
+                                visible=False, margin_start=24,
+                                margin_end=24, margin_bottom=16,
+                                justify=Gtk.Justification.CENTER)
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        outer.append(page)
+        outer.append(self.status)
+        page.set_vexpand(True)
+        view.set_content(outer)
+        self.set_content(view)
+
+    def _busy(self, on):
+        self.go.set_sensitive(not on)
+        self.browse.set_sensitive(not on)
+
+    def _failed(self, error):
+        self._busy(False)
+        self.waiting.set_visible(False)
+        self.status.set_label(_(self.nc.message_key(error)))
+        self.status.set_visible(True)
+
+    def _finished(self, user):
+        # The parent may be Settings, which has no toast() of its own; an
+        # error here once left this dialog spinning after a good sign-in.
+        say(self.parent_window, _("nc_signed_in", user=user))
+        self.close()
+        self._on_done()
+
+    def _typed(self):
+        server, user = self.server.get_text(), self.user.get_text().strip()
+        secret = self.password.get_text()
+        self.status.set_visible(False)
+        self._busy(True)
+
+        def work():
+            # tried first, kept only once the server has said yes
+            self.nc.test_connection(server, user, secret)
+            self.nc.save_account(server, user, secret)
+            return user
+
+        def done(result, error):
+            self.password.set_text("")
+            if error:
+                self._failed(error)
+            else:
+                self._finished(result)
+        run_async(work, done)
+
+    def _browser(self):
+        server = self.server.get_text()
+        self.status.set_visible(False)
+        self._busy(True)
+        cancel = self._cancel
+
+        def opened(flow, error):
+            if error:
+                self._failed(error)
+                return
+            Gio.AppInfo.launch_default_for_uri(flow.login, None)
+            self.waiting.set_visible(True)
+            run_async(lambda: wait(flow), done)
+
+        def wait(flow):
+            # Twenty minutes is how long Nextcloud itself keeps the flow.
+            deadline = time.time() + 20 * 60
+            while time.time() < deadline and not cancel.is_set():
+                user = self.nc.login_flow_poll(flow, server)
+                if user:
+                    return user
+                time.sleep(2)
+            raise self.nc.NextcloudError("login-timeout")
+
+        def done(user, error):
+            if cancel.is_set():
+                return
+            if error:
+                self._failed(error)
+            else:
+                self._finished(user)
+        run_async(lambda: self.nc.login_flow_start(server), opened)
+
+
+# --------------------------------------------------------------------------- #
+# Nextcloud in Settings and in the setup
+# --------------------------------------------------------------------------- #
+NC_KEEP = [0, 3, 5, 10, 25, 50]
+NC_DAYS = [0, 7, 30, 90, 365]
+# How often the automatic backup runs, in hours; 0 is "only by hand".
+NC_BACKUP_HOURS = [0, 6, 12, 24, 168]
+
+
+def nextcloud_error(error):
+    """A Nextcloud failure as one sentence. Only the short code is ever
+    looked at; anything unexpected says so plainly, and the terminal gets
+    the kind of failure without its text."""
+    import sys
+    from . import nextcloud
+    key = nextcloud.message_key(error)
+    if key == "nc_err_other":
+        print(f"petacore: nextcloud: {str(error)[:80]}", file=sys.stderr)
+    return _(key)
+
+
+def nc_when(ident, when):
+    from .gdrive import backup_day
+    if not when:
+        return ident
+    return (backup_day(when) + " "
+            + time.strftime("%H:%M:%S", time.localtime(when)))
+
+
+def nc_minutes_label(minutes):
+    return _("nc_every_minute") if minutes == 1 \
+        else _("every_min", n=minutes)
+
+
+def nc_hours_label(hours):
+    if not hours:
+        return _("nc_backup_manual")
+    if hours == 24:
+        return _("nc_daily")
+    if hours == 168:
+        return _("nc_weekly")
+    return _("nc_every_hours", n=hours)
+
+
+class NextcloudSettings:
+    """The Nextcloud rows, as Settings and the setup show them.
+
+    Holds no state of its own beyond the widgets: every row reads the
+    backend when it is built, and `on_change` is asked to build the rows
+    again after anything changes, so what is shown is always what is true.
+    `host` is the window in front (dialogs open over it); `window` is the
+    main window, which owns the long operations.
+    """
+
+    def __init__(self, host, window, on_change):
+        from . import nextcloud
+        self.nc = nextcloud
+        self.host = host
+        self.window = window
+        self.on_change = on_change
+
+    def say(self, text):
+        say(self.host, text)
+
+    # -- groups --------------------------------------------------------------
+    def connection_group(self, title=None):
+        nc = self.nc
+        group = Adw.PreferencesGroup(title=title or "Nextcloud",
+                                     description=_("nc_intro"))
+        acct = nc.account()
+        account = Adw.ActionRow(
+            title=(_("nc_account_is", user=acct["user"],
+                     server=acct["server"].split("://", 1)[-1])
+                   if acct["signed_in"] else _("nc_account_none")))
+        account.set_title_lines(2)
+        account.add_prefix(brand_image("nextcloud", 28,
+                                       fallback_icon="folder-remote-symbolic"))
+        button = Gtk.Button(
+            label=_("nc_sign_out") if acct["signed_in"] else _("nc_sign_in"),
+            valign=Gtk.Align.CENTER,
+            css_classes=[] if acct["signed_in"] else ["suggested-action"])
+        button.connect("clicked", lambda *a: self.sign_out()
+                       if acct["signed_in"] else self.sign_in())
+        account.add_suffix(button)
+        group.add(account)
+        group.add(self.certificate_row())
+
+        self.folder = Adw.EntryRow(title=_("nc_folder"),
+                                   show_apply_button=True)
+        self.folder.set_text(nc.folder())
+        self.folder.connect("apply", self._folder_changed)
+        group.add(self.folder)
+        hint = Adw.ActionRow(subtitle=_("nc_folder_hint"),
+                             css_classes=["property"])
+        hint.add_prefix(Gtk.Image(icon_name="folder-remote-symbolic"))
+        hint.set_subtitle_lines(4)
+        group.add(hint)
+
+        self.test_row = Adw.ActionRow(title=_("nc_test"))
+        self.test_row.add_prefix(Gtk.Image(
+            icon_name="network-transmit-receive-symbolic"))
+        self.test_btn = Gtk.Button(label=_("nc_test"),
+                                   valign=Gtk.Align.CENTER)
+        self.test_btn.set_sensitive(nc.ready())
+        self.test_btn.connect("clicked", lambda *a: self.test())
+        self.test_row.add_suffix(self.test_btn)
+        group.add(self.test_row)
+        return group
+
+    def certificate_row(self):
+        info = self.nc.certificate_info()
+        cert = Adw.ExpanderRow(title=_("nc_cert"),
+                               subtitle=self.cert_text(info))
+        cert.set_subtitle_lines(3)
+        icon = ("channel-secure-symbolic" if info["state"] == "ready"
+                and not info["expired"] else "dialog-warning-symbolic")
+        cert.add_prefix(Gtk.Image(icon_name=icon))
+        cert.set_expanded(info["state"] != "ready")
+        for label, handler in ((_("nc_make_request"), self.make_request),
+                               (_("nc_import_cert"), self.import_cert),
+                               (_("nc_import_p12"), self.import_p12)):
+            row = Adw.ActionRow(title=label, activatable=True)
+            row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
+            row.connect("activated", lambda *a, h=handler: h())
+            cert.add_row(row)
+        return cert
+
+    def cert_text(self, info):
+        if info["state"] == "none":
+            return _("nc_cert_none")
+        if info["state"] == "pending":
+            return _("nc_cert_pending")
+        day = time.strftime("%d.%m.%Y", time.localtime(info["expires"]))
+        text = _("nc_cert_expired" if info["expired"] else "nc_cert_ready",
+                 name=info["subject"] or "—", date=day)
+        if info["pending"]:
+            text += "\n" + _("nc_cert_renewing")
+        return text
+
+    def password_row(self):
+        has = self.nc.has_backup_password()
+        pw = Adw.ActionRow(title=_("nc_password"),
+                           subtitle=_("nc_password_set") if has
+                           else _("nc_password_none"))
+        pw.set_subtitle_lines(3)
+        pw.add_prefix(Gtk.Image(icon_name="dialog-password-symbolic"))
+        change = Gtk.Button(label=_("nc_password_change"),
+                            valign=Gtk.Align.CENTER,
+                            css_classes=[] if has else ["suggested-action"])
+        change.connect("clicked", lambda *a: self.set_password())
+        pw.add_suffix(change)
+        return pw
+
+    def sync_group(self):
+        """Keeping in step, the schedule and the backups — the part that
+        stands where Drive's own rows stand in Settings."""
+        group = Adw.PreferencesGroup(title=_("nc_live_head"))
+        fetch = Adw.ActionRow(title=_("nc_import_from"), activatable=True,
+                              sensitive=self.nc.ready())
+        fetch.add_prefix(Gtk.Image(icon_name="folder-download-symbolic"))
+        fetch.connect("activated", lambda *a: self.window
+                      .import_nc_projects(auto=False, parent_window=self.host))
+        group.add(fetch)
+
+        auto = Adw.SwitchRow(title=_("nc_autosync"),
+                             subtitle=_("nc_autosync_hint"),
+                             subtitle_lines=4,
+                             active=config.get("nc_autosync"))
+        auto.add_prefix(Gtk.Image(icon_name="emblem-synchronizing-symbolic"))
+        group.add(auto)
+        from .ncsync import CHECK_MINUTES as minutes
+        every = Adw.ComboRow(
+            title=_("autopull_every"),
+            model=Gtk.StringList.new([nc_minutes_label(m) for m in minutes]),
+            sensitive=config.get("nc_autosync"))
+        every.add_prefix(Gtk.Image(icon_name="alarm-symbolic"))
+        current = config.get("nc_check_minutes")
+        every.set_selected(minutes.index(current) if current in minutes
+                           else 0)
+        group.add(every)
+
+        def sync_changed(*_a):
+            config.set("nc_autosync", auto.get_active())
+            config.set("nc_check_minutes", minutes[every.get_selected()])
+            every.set_sensitive(auto.get_active())
+            if hasattr(self.window, "restart_autopull"):
+                self.window.restart_autopull(first_delay=2)
+        auto.connect("notify::active", sync_changed)
+        every.connect("notify::selected", sync_changed)
+
+        hours = NC_BACKUP_HOURS
+        backup = Adw.ComboRow(
+            title=_("nc_auto_backup"), subtitle=_("nc_auto_backup_hint"),
+            subtitle_lines=3,
+            model=Gtk.StringList.new([nc_hours_label(h) for h in hours]))
+        backup.add_prefix(Gtk.Image(icon_name="security-high-symbolic"))
+        current = config.get("nc_backup_hours")
+        backup.set_selected(hours.index(current) if current in hours else 3)
+        backup.connect("notify::selected", lambda r, *a: config.set(
+            "nc_backup_hours", hours[r.get_selected()]))
+        group.add(backup)
+        group.add(self.password_row())
+
+        labels = [_("arch_keep_all")] + [_("arch_keep_n", n=n)
+                                         for n in NC_KEEP[1:]]
+        keep = Adw.ComboRow(title=_("nc_keep"), subtitle=_("arch_keep_hint"),
+                            subtitle_lines=3,
+                            model=Gtk.StringList.new(labels))
+        keep.add_prefix(Gtk.Image(icon_name="edit-copy-symbolic"))
+        current = config.get("nc_keep_count") or 0
+        keep.set_selected(NC_KEEP.index(current) if current in NC_KEEP
+                          else 0)
+        keep.connect("notify::selected", lambda r, *a: config.set(
+            "nc_keep_count", NC_KEEP[r.get_selected()]))
+        group.add(keep)
+        labels = [_("nc_days_forever")] + [_("nc_days_n", n=n)
+                                           for n in NC_DAYS[1:]]
+        days = Adw.ComboRow(title=_("nc_keep_days"),
+                            subtitle=_("nc_keep_days_hint"),
+                            subtitle_lines=3,
+                            model=Gtk.StringList.new(labels))
+        days.add_prefix(Gtk.Image(icon_name="x-office-calendar-symbolic"))
+        current = config.get("nc_keep_days") or 0
+        days.set_selected(NC_DAYS.index(current) if current in NC_DAYS
+                          else 0)
+        days.connect("notify::selected", lambda r, *a: config.set(
+            "nc_keep_days", NC_DAYS[r.get_selected()]))
+        group.add(days)
+
+        for title, icon, opener in (
+                (_("nc_show_backups"), "document-open-recent-symbolic",
+                 self.show_sealed),
+                (_("nc_replaced"), "edit-undo-symbolic",
+                 self.show_replaced)):
+            row = Adw.ActionRow(title=title, activatable=True)
+            row.add_prefix(Gtk.Image(icon_name=icon))
+            row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
+            row.connect("activated", lambda *a, o=opener: o())
+            group.add(row)
+        return group
+
+    def show_sealed(self):
+        project = config.active_project()
+        if project:
+            NextcloudBackupsWindow(self.host, self.window, project).present()
+
+    def show_replaced(self):
+        project = config.active_project()
+        if project:
+            BackupsWindow(self.host, project).present()
+
+    # -- the certificate -----------------------------------------------------
+    def make_request(self):
+        def chosen(values):
+            name = values[0].strip() or self.nc.device()
+            fd = Gtk.FileDialog(title=_("nc_make_request").rstrip("…"),
+                                initial_name=f"{name}.csr")
+            fd.save(self.host, None, lambda d, r: self._save_request(
+                d, r, name))
+        ask_fields(self.host, _("nc_make_request").rstrip("…"),
+                   _("nc_request_body"),
+                   [(_("nc_device"), False, self.nc.device())],
+                   _("nc_make_request").rstrip("…"), chosen)
+
+    def _save_request(self, dialog, result, name):
+        try:
+            gfile = dialog.save_finish(result)
+        except GLib.Error:
+            return
+        if not gfile:
+            return
+        dest = gfile.get_path()
+
+        def work():
+            config.set("nc_device", name)
+            self.nc.create_request(name)
+            return self.nc.save_request(dest)
+
+        def done(path, error):
+            self.say(nextcloud_error(error) if error
+                     else _("nc_request_saved", path=path))
+            self.on_change()
+        run_async(work, done)
+
+    def _pick(self, title, then):
+        fd = Gtk.FileDialog(title=title)
+
+        def picked(dialog, result):
+            try:
+                gfile = dialog.open_finish(result)
+            except GLib.Error:
+                return
+            if gfile:
+                then(gfile.get_path())
+        fd.open(self.host, None, picked)
+
+    def import_cert(self):
+        def got_cert(cert):
+            if self.nc.certificate_info()["pending"]:
+                self._finish_import(lambda: self.nc.import_certificate(cert))
+                return
+
+            # not the answer to a request made here: its key comes too
+            def got_key(key):
+                ask_fields(self.host, _("nc_import_cert").rstrip("…"),
+                           _("nc_password_once"),
+                           [(_("nc_key_password"), True, "")],
+                           _("nc_import"),
+                           lambda v: self._finish_import(
+                               lambda: self.nc.import_certificate(
+                                   cert, key, v[0])))
+            self._pick(_("nc_pick_key"), got_key)
+        self._pick(_("nc_pick_cert"), got_cert)
+
+    def import_p12(self):
+        def got(path):
+            ask_fields(self.host, _("nc_import_p12").rstrip("…"),
+                       _("nc_password_once"),
+                       [(_("nc_p12_password"), True, "")], _("nc_import"),
+                       lambda v: self._finish_import(
+                           lambda: self.nc.import_p12(path, v[0])))
+        self._pick(_("nc_pick_p12"), got)
+
+    def _finish_import(self, work):
+        def done(_info, error):
+            self.say(nextcloud_error(error) if error
+                     else _("nc_import_done"))
+            self.on_change()
+        run_async(work, done)
+
+    # -- the account -----------------------------------------------------------
+    def sign_in(self):
+        def signed_in():
+            self.on_change()
+            if hasattr(self.window, "restart_autopull"):
+                self.window.restart_autopull(first_delay=2)
+        NextcloudSignInDialog(self.host, on_done=signed_in).present()
+
+    def sign_out(self):
+        self.nc.sign_out()
+        self.on_change()
+
+    def _folder_changed(self, row):
+        text = row.get_text().strip().strip("/")
+        try:
+            self.nc.check_folder(text)
+        except self.nc.NextcloudError as error:
+            self.say(nextcloud_error(error))
+            row.set_text(self.nc.folder())
+            return
+        config.set("nc_folder", text)
+        self.on_change()
+
+    def test(self):
+        self.test_btn.set_sensitive(False)
+        self.test_row.set_subtitle(_("nc_loading"))
+        row, btn = self.test_row, self.test_btn
+
+        def done(quota, error):
+            btn.set_sensitive(True)
+            if error:
+                text = nextcloud_error(error)
+            elif isinstance(quota.get("used"), int) and \
+                    isinstance(quota.get("free"), int) and quota["free"] >= 0:
+                text = _("nc_test_ok", used=human_size(quota["used"]),
+                         free=human_size(quota["free"]))
+            else:
+                text = _("nc_test_ok_plain")
+            row.set_subtitle(text)
+            row.set_subtitle_lines(3)
+        run_async(lambda: self.nc.test_connection(), done)
+
+    def set_password(self, then=None):
+        def chosen(values):
+            try:
+                self.nc.set_backup_password(values[0])
+            except self.nc.NextcloudError as error:
+                self.say(nextcloud_error(error))
+                return
+            self.say(_("nc_password_saved"))
+            self.on_change()
+            if then:
+                then()
+        ask_fields(self.host, _("nc_password"), _("nc_password_body"),
+                   [(_("nc_password"), True, ""),
+                    (_("nc_password_again"), True, "")],
+                   _("nc_password_change").rstrip("…"), chosen, match=True)
+
+
+class NextcloudBackupsWindow(Adw.Window):
+    """The encrypted backups of one project on Nextcloud: make one now,
+    carry on with one that was cut short, put one back, remove one.
+
+    Backups and restores belong to the main window (start_nextcloud), so
+    closing this one does not stop them; it only stops watching.
+    """
+
+    def __init__(self, parent, window, project):
+        super().__init__(transient_for=parent, modal=True,
+                         default_width=620, default_height=680)
+        from . import nextcloud
+        self.nc = nextcloud
+        self.window = window
+        self.project = project
+        self.settings = NextcloudSettings(self, window, self.refresh)
+        toolbar = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        header.set_title_widget(Adw.WindowTitle(
+            title=_("nc_sealed_title"), subtitle=project["name"]))
+        toolbar.add_top_bar(header)
+        self.toasts = Adw.ToastOverlay()
+        self.holder = Adw.Bin(vexpand=True)
+        self.toasts.set_child(self.holder)
+        toolbar.set_content(self.toasts)
+        self.set_content(toolbar)
+        self.refresh()
+
+    def toast(self, text):
+        self.toasts.add_toast(Adw.Toast(title=text, timeout=4))
+
+    def refresh(self):
+        page = Adw.PreferencesPage()
+        page.add(self._backups())
+        self.list_group = Adw.PreferencesGroup(title=_("nc_library"))
+        page.add(self.list_group)
+        self.holder.set_child(page)
+        self.preferences = page
+        self._load()
+
+    def _backups(self):
+        nc, project = self.nc, self.project
+        group = Adw.PreferencesGroup(
+            title=_("nc_backups_head", name=project["name"]))
+        group.add(self.settings.password_row())
+        waiting = nc.pending(project["path"])
+        if waiting is not None:
+            row = Adw.ActionRow(title=_("nc_pending", when=nc_when(
+                waiting["ident"], waiting.get("time"))))
+            row.set_title_lines(3)
+            row.add_prefix(Gtk.Image(
+                icon_name="media-playback-pause-symbolic"))
+            for label, handler, css in (
+                    (_("nc_discard"), self._ask_discard, []),
+                    (_("nc_resume"), self._backup, ["suggested-action"])):
+                b = Gtk.Button(label=label, valign=Gtk.Align.CENTER,
+                               css_classes=css)
+                b.connect("clicked", lambda *a, h=handler: h())
+                row.add_suffix(b)
+            group.add(row)
+        self.make = Gtk.Button(label=_("nc_backup_now"),
+                               halign=Gtk.Align.CENTER, margin_top=14,
+                               css_classes=["suggested-action", "pill"])
+        self.make.set_sensitive(nc.ready() and waiting is None)
+        self.make.connect("clicked", lambda *a: self._backup())
+        group.add(self.make)
+        self.progress = Gtk.ProgressBar(visible=False, margin_top=10,
+                                        show_text=True)
+        group.add(self.progress)
+        self.going = Gtk.Label(label=_("nc_goes_on"), visible=False,
+                               wrap=True, margin_top=6, xalign=0.5,
+                               css_classes=["dim-label", "caption"])
+        group.add(self.going)
+        running = nc.job_for(project["path"])
+        if running is not None:
+            self._follow(running)
+        return group
+
+    def _note(self, text, icon):
+        row = Adw.ActionRow(subtitle=text)
+        row.set_subtitle_lines(3)
+        row.add_prefix(Gtk.Image(icon_name=icon))
+        self.list_group.add(row)
+
+    def _load(self):
+        if not self.nc.ready():
+            self._note(_("nc_need_setup"), "dialog-information-symbolic")
+            return
+        loading = Adw.ActionRow(subtitle=_("nc_loading"))
+        loading.add_prefix(Gtk.Spinner(spinning=True))
+        self.list_group.add(loading)
+        group = self.list_group
+        name = self.project["name"]
+
+        def shown(items, error):
+            if group is not self.list_group:
+                return                  # rebuilt meanwhile
+            group.remove(loading)
+            if error:
+                self._note(nextcloud_error(error), "dialog-warning-symbolic")
+            elif not items:
+                self._note(_("nc_empty"), "document-open-recent-symbolic")
+            for item in items or []:
+                group.add(self._row(item))
+        run_async(lambda: self.nc.list_backups(name), shown)
+
+    def _row(self, item):
+        row = Adw.ActionRow(title=nc_when(item["id"], item["time"]),
+                            subtitle=human_size(item["bytes"]))
+        row.add_prefix(Gtk.Image(icon_name="package-x-generic-symbolic"))
+        for icon, tip, handler in (
+                ("edit-undo-symbolic", _("nc_restore"), self._ask_restore),
+                ("user-trash-symbolic", _("nc_remove"), self._ask_remove)):
+            button = Gtk.Button(icon_name=icon, tooltip_text=tip,
+                                valign=Gtk.Align.CENTER, css_classes=["flat"])
+            button.connect("clicked", lambda *a, h=handler, i=item: h(i))
+            row.add_suffix(button)
+        return row
+
+    def _backup(self):
+        project = self.project
+        if self.nc.job_for(project["path"]):
+            return
+        if not self.nc.has_backup_password() and \
+                self.nc.pending(project["path"]) is None:
+            self.settings.set_password(then=self._backup)
+            return
+        self._follow(self.window.start_nextcloud(project, "backup"))
+
+    def _follow(self, job):
+        self.make.set_sensitive(False)
+        self.progress.set_visible(True)
+        self.progress.set_text(_("nc_working") if job.kind == "backup"
+                               else _("op_nc_restore"))
+        self.going.set_visible(True)
+        GLib.timeout_add(400, self._tick, job, self.progress)
+
+    def _tick(self, job, bar):
+        if bar is not self.progress or not self.get_visible():
+            return False                # rebuilt or closed: the window reports
+        if not job.done:
+            bar.set_fraction(job.percent / 100)
+            return True
+        self.refresh()
+        return False
+
+    def _ask_discard(self):
+        dialog = Adw.MessageDialog(transient_for=self,
+                                   heading=_("nc_discard_q"),
+                                   body=_("nc_discard_body"))
+        dialog.add_response("cancel", _("cancel"))
+        dialog.add_response("go", _("nc_discard"))
+        dialog.set_response_appearance("go",
+                                       Adw.ResponseAppearance.DESTRUCTIVE)
+        path = self.project["path"]
+        dialog.connect("response", lambda _d, r: r == "go" and run_async(
+            lambda: self.nc.discard_pending(path),
+            lambda *a: self.refresh()))
+        dialog.present()
+
+    def _ask_restore(self, item):
+        when = nc_when(item["id"], item["time"])
+        if self.nc.has_backup_password():
+            dialog = Adw.MessageDialog(
+                transient_for=self, heading=_("nc_restore_q", name=when),
+                body=_("nc_restore_body"))
+            dialog.add_response("cancel", _("cancel"))
+            dialog.add_response("go", _("nc_restore"))
+            dialog.set_response_appearance("go",
+                                           Adw.ResponseAppearance.SUGGESTED)
+            dialog.connect("response", lambda _d, r: r == "go"
+                           and self._restore(item, None))
+            dialog.present()
+            return
+        # A backup made on another computer: its password is asked for
+        # here, used for this restore and not kept.
+        ask_fields(self, _("nc_restore_q", name=when), _("nc_restore_body"),
+                   [(_("nc_password"), True, "")], _("nc_restore"),
+                   lambda v: self._restore(item, v[0]))
+
+    def _restore(self, item, password):
+        self._follow(self.window.start_nextcloud(
+            self.project, "restore", ident=item["id"], password=password))
+
+    def _ask_remove(self, item):
+        when = nc_when(item["id"], item["time"])
+        dialog = Adw.MessageDialog(transient_for=self,
+                                   heading=_("nc_remove_q", name=when),
+                                   body=_("nc_remove_body"))
+        dialog.add_response("cancel", _("cancel"))
+        dialog.add_response("go", _("nc_remove"))
+        dialog.set_response_appearance("go",
+                                       Adw.ResponseAppearance.DESTRUCTIVE)
+        name = self.project["name"]
+
+        def go():
+            def done(_v, error):
+                self.toast(nextcloud_error(error) if error
+                           else _("nc_removed"))
+                self.refresh()
+            run_async(lambda: self.nc.remove(name, item["id"]), done)
+        dialog.connect("response", lambda _d, r: r == "go" and go())
+        dialog.present()
+
+
+class ShareCardWindow(Adw.Window):
+    """The share card as it will be saved, before anything is written.
+
+    The project's own name may be an internal codename and the card is
+    meant to be posted publicly, so the name can be changed here and the
+    picture follows it.
+    """
+
+    # Room for the picture on a small laptop's screen, by shape.
+    PREVIEW = {"story": (315, 560), "square": (460, 460),
+               "wide": (640, 360)}
+
+    def __init__(self, window, name, data, shape):
+        super().__init__(transient_for=window, modal=True, resizable=False,
+                         title=_("share_card"))
+        self.window = window
+        self.name = name
+        self.data = data
+        self.shape = shape
+        self._turn = 0             # which drawing is the newest one asked for
+        self._timer = 0
+
+        width, height = self.PREVIEW[shape]
+        self.picture = Gtk.Picture(
+            can_shrink=True, content_fit=Gtk.ContentFit.CONTAIN,
+            alternative_text=_("share_card"), width_request=width,
+            height_request=height, halign=Gtk.Align.CENTER,
+            valign=Gtk.Align.CENTER, css_classes=["petacore-card-preview"])
+
+        self.entry = Adw.EntryRow(title=_("card_name"), text=name,
+                                  activates_default=True)
+        self.entry.connect("changed", self._on_name)
+        holder = Gtk.ListBox(css_classes=["boxed-list"],
+                             selection_mode=Gtk.SelectionMode.NONE)
+        holder.append(self.entry)
+        self.save = Gtk.Button(label=_("save"), halign=Gtk.Align.START,
+                               css_classes=["petacore-primary"])
+        self.save.connect("clicked", lambda *_a: self._choose_file())
+
+        side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20,
+                       valign=Gtk.Align.CENTER)
+        side.append(holder)
+        side.append(Gtk.Label(label=_("card_name_hint"), xalign=0, wrap=True,
+                              max_width_chars=34,
+                              css_classes=["petacore-note"]))
+        side.append(self.save)
+
+        # beside a tall picture, under a wide one
+        wide = shape == "wide"
+        if not wide:
+            side.set_size_request(300, -1)
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL if wide
+                       else Gtk.Orientation.HORIZONTAL, spacing=32,
+                       margin_top=8, margin_bottom=32, margin_start=32,
+                       margin_end=32)
+        body.append(self.picture)
+        body.append(side)
+        toolbar = Adw.ToolbarView(content=body)
+        toolbar.add_top_bar(Adw.HeaderBar())
+        self.set_content(toolbar)
+        self.set_default_widget(self.save)
+
+        keys = Gtk.ShortcutController()
+        keys.add_shortcut(Gtk.Shortcut.new(
+            Gtk.ShortcutTrigger.parse_string("Escape"),
+            Gtk.CallbackAction.new(lambda *_a: self.close() or True)))
+        self.add_controller(keys)
+        self.connect("close-request", self._on_close)
+        self._draw()
+
+    def _shown_name(self):
+        return self.entry.get_text().strip() or self.name
+
+    # -- the picture --------------------------------------------------------
+    def _on_name(self, _entry):
+        """Draw again once the typing pauses, not at every letter."""
+        if self._timer:
+            GLib.source_remove(self._timer)
+        self._timer = GLib.timeout_add(200, self._draw)
+
+    def _draw(self):
+        import tempfile
+        from . import sharecard
+        self._timer = 0
+        self._turn += 1
+        turn, name = self._turn, self._shown_name()
+
+        def work():
+            # the very file that would be saved, in a folder of its own
+            # that is gone again as soon as it has been read
+            with tempfile.TemporaryDirectory() as folder:
+                path = sharecard.write_png(os.path.join(folder, "card.png"),
+                                           name, self.data, self.shape)
+                with open(path, "rb") as f:
+                    return f.read()
+
+        def done(png, error):
+            if turn != self._turn:
+                return             # a newer name is already on its way
+            if error:
+                # Without a converter there is no picture to show, but the
+                # card can still be saved, and saving says what is missing.
+                self.picture.set_visible(False)
+                return
+            self.picture.set_paintable(self._sized(png))
+            self.picture.set_visible(True)
+
+        run_async(work, done)
+        return False
+
+    def _sized(self, png):
+        """The card at the preview's size. A picture asks for as much room
+        as its image has pixels, and 1920 of them would fill the screen."""
+        from gi.repository import Gdk, Graphene, Gsk
+        width, height = self.PREVIEW[self.shape]
+        snapshot = Gtk.Snapshot()
+        snapshot.append_scaled_texture(
+            Gdk.Texture.new_from_bytes(GLib.Bytes.new(png)),
+            Gsk.ScalingFilter.TRILINEAR,
+            Graphene.Rect().init(0, 0, width, height))
+        return snapshot.to_paintable(Graphene.Size().init(width, height))
+
+    def _on_close(self, *_args):
+        if self._timer:
+            GLib.source_remove(self._timer)
+            self._timer = 0
+        self._turn += 1            # whatever is still being drawn is not used
+        return False
+
+    # -- saving ---------------------------------------------------------------
+    def _choose_file(self):
+        name = self._shown_name()
+        dialog = Gtk.FileDialog(
+            title=_("share_card"),
+            initial_name=f'{name.replace("/", "-")}-{self.shape}.png')
+        png_filter = Gtk.FileFilter()
+        png_filter.set_name("PNG")
+        png_filter.add_pattern("*.png")
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(png_filter)
+        dialog.set_filters(filters)
+        dialog.set_default_filter(png_filter)
+        dialog.save(self, None, self._on_file, name)
+
+    def _on_file(self, dialog, result, name):
+        try:
+            chosen = dialog.save_finish(result)
+        except GLib.Error:
+            return                 # changed their mind: the preview stays
+        if chosen:
+            self._write(chosen.get_path(), name)
+
+    def _write(self, path, name):
+        from . import sharecard
+        self.save.set_sensitive(False)
+
+        def done(written, error):
+            if isinstance(error, sharecard.PngUnavailable):
+                self.window.toast(_("png_unavailable"))
+            elif error:
+                self.window.toast(str(error))
+            else:
+                self.window.toast(
+                    _("card_saved", p=os.path.basename(written)))
+            self.close()
+
+        run_async(lambda: sharecard.write_png(path, name, self.data,
+                                              self.shape), done)

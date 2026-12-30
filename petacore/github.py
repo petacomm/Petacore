@@ -30,7 +30,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from . import __version__
+from . import __version__, pq
 
 API = "https://api.github.com"
 UPLOADS = "https://uploads.github.com"
@@ -89,7 +89,7 @@ def _call(method, url, token="", body=None, data=None,
     req = urllib.request.Request(url, data=payload, headers=headers,
                                  method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with pq.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
             return json.loads(raw.decode("utf-8")) if raw else {}
     except urllib.error.HTTPError as e:
@@ -232,7 +232,7 @@ def _post(url, data):
         "User-Agent": USER_AGENT,
     })
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with pq.urlopen(req, timeout=20) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", "replace")

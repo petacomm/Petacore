@@ -1,7 +1,7 @@
 """Google Drive synchronization for Petacore, built on rclone.
 
 Each user connects their own Google Drive account (browser OAuth handled by
-rclone). Petacore creates a "Petacomm Petacore™" folder in their Drive and
+rclone). Petacore creates a "Petacomm Petacore" folder in their Drive and
 mirrors every project into its own subfolder — source code and media files
 included (.git and other noise excluded).
 """
@@ -18,8 +18,15 @@ import tempfile
 import time
 import uuid
 
+from . import pq
+
 REMOTE = "petacore-gdrive"
-DRIVE_FOLDER = "Petacomm Petacore™"
+DRIVE_FOLDER = "Petacomm Petacore"
+# Earlier versions named the folder with a trademark sign. Users
+# already have projects in it, so the first Drive operation of a session
+# moves the old folder to the plain name instead of starting an empty one
+# beside it. See ensure_folder.
+LEGACY_FOLDER = DRIVE_FOLDER + "\u2122"   # the name before the sign went
 # Petacore's own corner of the Drive folder: backups and the note saying
 # which computer sent each project last. The dot keeps it out of the way
 # and out of the project list.
@@ -28,7 +35,13 @@ SYSTEM_FOLDER = ".petacore"
 # the backups the first time a project is synced again, and it goes away.
 LEGACY_ATTIC = "_Replaced files"
 ATTIC_FOLDER = LEGACY_ATTIC          # kept for older translations
-EXCLUDES = [".git/**", ".petacore/**", "__pycache__/**",
+# ".git/**" keeps out a repository folder, but git also accepts a plain
+# file named .git ("gitdir: elsewhere") and then reads that other folder's
+# config, hooks and fsmonitor command as if they were the project's own.
+# Whoever can write into the Drive folder could otherwise plant one, and
+# the next git status Petacore runs would carry out their command — so the
+# file form is kept out of every transfer too.
+EXCLUDES = [".git", ".git/**", ".petacore/**", "__pycache__/**",
             "node_modules/**", ".venv/**"]
 # Documents Petacore keeps next to a project on Drive only (Next Updates,
 # public keys). A sync neither downloads them nor treats them as removed.
@@ -39,10 +52,44 @@ class DriveError(Exception):
     pass
 
 
+def check_name(project_name: str) -> str:
+    """A project's name becomes a folder on Drive, and part of the path of
+    its backups and its state note. Refuse anything that would step outside
+    that folder or land in Petacore's own hidden corner: a slash, "..", a
+    leading dot, control characters, or nothing at all."""
+    name = project_name if isinstance(project_name, str) else ""
+    if (not name.strip() or "/" in name or "\\" in name
+            or name.startswith(".") or len(name) > 200
+            or any(ord(c) < 32 or ord(c) == 127 for c in name)):
+        raise DriveError("bad-name")
+    return name
+
+
+def project_root(project_name: str) -> str:
+    """The project's own folder on Drive, as an rclone path."""
+    return f"{REMOTE}:{DRIVE_FOLDER}/{check_name(project_name)}"
+
+
+def describe_error(error) -> str:
+    """A Drive failure as a sentence the user can act on. rclone's own
+    output goes to the terminal for whoever is looking into it, not into
+    the window."""
+    import sys
+    from .i18n import translator as _
+    code = str(error or "")
+    key = {"rclone-missing": "rclone_missing",
+           "bad-name": "drive_bad_name"}.get(code)
+    if key:
+        return _(key)
+    if code:
+        print(f"petacore: Google Drive: {code}", file=sys.stderr)
+    return _("drive_failed")
+
+
 def _run(args, timeout=600):
     try:
         proc = subprocess.run(["rclone"] + args, capture_output=True,
-                              text=True, timeout=timeout)
+                              text=True, timeout=timeout, env=pq.go_env())
     except FileNotFoundError:
         raise DriveError("rclone-missing")
     except subprocess.TimeoutExpired:
@@ -66,6 +113,47 @@ def connected() -> bool:
         return False
 
 
+def _exists(remote_path: str) -> bool:
+    try:
+        _run(["lsjson", "--stat", remote_path], timeout=60)
+        return True
+    except DriveError:
+        return False
+
+
+_folder_checked = False
+
+
+def ensure_folder():
+    """Carry an older Drive folder whose name ended in a trademark sign
+    over to the plain name, at most once per session.
+
+    Nothing is ever deleted here. If only the old folder exists it is
+    renamed, which Drive does server-side, so no file travels. If both
+    names exist — two computers on different versions, say — the old one is
+    copied in with --ignore-existing, so a file already under the new name
+    always wins and the old folder is left in place for the user to check.
+    """
+    global _folder_checked
+    if _folder_checked:
+        return
+    _folder_checked = True
+    old = f"{REMOTE}:{LEGACY_FOLDER}"
+    new = f"{REMOTE}:{DRIVE_FOLDER}"
+    try:
+        if not _exists(old):
+            return
+        if _exists(new):
+            _run(["copy", old, new, "--ignore-existing",
+                  "--create-empty-src-dirs"], timeout=1800)
+        else:
+            _run(["moveto", old, new], timeout=600)
+    except DriveError:
+        # A rename is a convenience, never a precondition: if Drive is busy
+        # or offline the sync below simply uses the new folder.
+        pass
+
+
 def connect():
     """Start the Google sign-in: rclone opens the browser, the user clicks
     'Allow', and the remote is saved. Blocks until finished."""
@@ -84,8 +172,9 @@ def remote_size(project_name: str) -> int:
     "genuinely empty".
     """
     import json
-    target = f"{REMOTE}:{DRIVE_FOLDER}/{project_name}"
+    ensure_folder()
     try:
+        target = project_root(project_name)
         output = _run(["size", target, "--json"], timeout=120)
         return int(json.loads(output).get("bytes", -1))
     except (DriveError, ValueError, TypeError):
@@ -122,7 +211,8 @@ def _stream(args, progress):
     args = args + ["--stats", "500ms", "--stats-one-line", "-v"]
     try:
         proc = subprocess.Popen(["rclone"] + args, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.PIPE, text=True)
+                                stderr=subprocess.PIPE, text=True,
+                                env=pq.go_env())
     except FileNotFoundError:
         raise DriveError("rclone-missing")
     tail = []
@@ -150,7 +240,7 @@ def _transfer(args, progress):
 
 
 def sync_project(project_path: str, project_name: str, progress=None) -> str:
-    """Send the project to Drive:  Petacomm Petacore™/<name>/ …
+    """Send the project to Drive:  Petacomm Petacore/<name>/ …
 
     Drive is made to match this computer, but nothing on Drive is ever
     destroyed: a file the upload replaces or removes is moved into the
@@ -158,7 +248,8 @@ def sync_project(project_path: str, project_name: str, progress=None) -> str:
     Afterwards Drive notes that this computer sent the latest copy, which
     is what lets the others bring it in on their own.
     """
-    target = f"{REMOTE}:{DRIVE_FOLDER}/{project_name}"
+    ensure_folder()
+    target = project_root(project_name)
     backup = f"{_drive_backups(project_name)}/{_stamp()} · {_host()}"
     args = ["sync", project_path, target, "--create-empty-src-dirs",
             "--backup-dir", backup] + _filters()
@@ -189,7 +280,7 @@ def account_email() -> str:
             req = urllib.request.Request(
                 "https://www.googleapis.com/drive/v3/about?fields=user",
                 headers={"Authorization": f"Bearer {access}"})
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with pq.urlopen(req, timeout=15) as resp:
                 info = json.loads(resp.read().decode("utf-8"))
             return info.get("user", {}).get("emailAddress", "")
     except Exception:
@@ -198,8 +289,9 @@ def account_email() -> str:
 
 
 def list_remote_projects():
-    """Folder names under 'Petacomm Petacore™' in the connected Drive."""
+    """Folder names under 'Petacomm Petacore' in the connected Drive."""
     import json
+    ensure_folder()
     try:
         out = _run(["lsjson", f"{REMOTE}:{DRIVE_FOLDER}", "--dirs-only"],
                    timeout=120)
@@ -219,7 +311,8 @@ def pull_project(project_name: str, local_path: str, progress=None,
     removed here is first moved into this computer's backups. .git and the
     other excluded folders are left exactly as they are.
     """
-    source = f"{REMOTE}:{DRIVE_FOLDER}/{project_name}"
+    ensure_folder()
+    source = project_root(project_name)
     state = remote_state(project_name)
     stamp = _stamp()
     backup = os.path.join(_local_backups(local_path), stamp)
@@ -249,13 +342,14 @@ def note_synced(project_path, state):
 
 # --------------------------------------------------------------------------- #
 # Small JSON documents (Next Updates plans, public keys) stored alongside the
-# project inside "Petacomm Petacore™/<project>/".
+# project inside "Petacomm Petacore/<project>/".
 # --------------------------------------------------------------------------- #
 def put_json(project_name: str, filename: str, payload) -> str:
     """Upload a small JSON document next to the project on Drive."""
     import json
     import tempfile
-    target = f"{REMOTE}:{DRIVE_FOLDER}/{project_name}/{filename}"
+    ensure_folder()
+    target = f"{project_root(project_name)}/{filename}"
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False,
                                      encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=1)
@@ -274,7 +368,8 @@ def get_json(project_name: str, filename: str):
     """Download a small JSON document, or None when it isn't there yet."""
     import json
     import tempfile
-    source = f"{REMOTE}:{DRIVE_FOLDER}/{project_name}/{filename}"
+    ensure_folder()
+    source = f"{project_root(project_name)}/{filename}"
     dest_dir = tempfile.mkdtemp(prefix="petacore-drive-")
     local = os.path.join(dest_dir, filename)
     try:
@@ -290,6 +385,15 @@ def get_json(project_name: str, filename: str):
 def push_public_keys(project_name: str):
     """Back up the *public* halves of the signing keys so other machines can
     verify packages. Private keys are deliberately never uploaded."""
+    payload = public_keys_payload()
+    put_json(project_name, "petacore-public-keys.json", payload)
+    return len(payload["keys"])
+
+
+def public_keys_payload() -> dict:
+    """The public halves of this computer's signing keys, as the document
+    Drive and Nextcloud both keep. Nothing private is ever read here: gpg
+    is only asked to --export, which gives public keys alone."""
     from . import gpgsign
     keys = gpgsign.list_keys_detailed()
     exported = []
@@ -307,9 +411,7 @@ def push_public_keys(project_name: str):
             "expires": key["expires"],
             "public_key": armored,
         })
-    put_json(project_name, "petacore-public-keys.json",
-             {"version": 1, "keys": exported})
-    return len(exported)
+    return {"version": 1, "keys": exported}
 
 
 def _export_public_armored(fingerprint: str) -> str:
@@ -344,7 +446,8 @@ def _stamp() -> str:
 
 
 def _state_path(project_name):
-    return f"{REMOTE}:{DRIVE_FOLDER}/{SYSTEM_FOLDER}/state/{project_name}.json"
+    return (f"{REMOTE}:{DRIVE_FOLDER}/{SYSTEM_FOLDER}/state/"
+            f"{check_name(project_name)}.json")
 
 
 def _put_file(text, target):
@@ -362,6 +465,7 @@ def _put_file(text, target):
 
 def remote_state(project_name):
     """Who sent the project to Drive last, and when — None if unknown."""
+    ensure_folder()
     try:
         text = _run(["cat", _state_path(project_name)], timeout=60)
         state = json.loads(text)
@@ -381,6 +485,7 @@ def _project_entry(project_path):
 def _after_transfer(project_path, project_name, sent, state=None):
     """Remember where this computer stands relative to Drive, write the
     note for the others after an upload, and tidy old backups."""
+    pq.record_drive()
     from .config import config
     if sent:
         state = {"rev": uuid.uuid4().hex, "machine": machine_id(),
@@ -474,7 +579,8 @@ _STAMP = re.compile(r"^(\d{4}-\d{2}-\d{2})(?: (\d{2})\.(\d{2})\.(\d{2}))?"
 
 
 def _drive_backups(project_name):
-    return f"{REMOTE}:{DRIVE_FOLDER}/{SYSTEM_FOLDER}/backups/{project_name}"
+    return (f"{REMOTE}:{DRIVE_FOLDER}/{SYSTEM_FOLDER}/backups/"
+            f"{check_name(project_name)}")
 
 
 def _local_backups(project_path):
@@ -543,6 +649,7 @@ def list_backups(project_path, project_name, include_drive=True):
                           "files": sorted(files)})
     if include_drive:
         try:
+            ensure_folder()
             out = _run(["lsjson", "-R", "--files-only",
                         _drive_backups(project_name)], timeout=120)
             grouped = {}
@@ -640,7 +747,15 @@ def prune_backups(project_path, project_name, days=None):
     out = _run(["lsjson", "--dirs-only", _drive_backups(project_name)],
                timeout=120)
     for entry in json.loads(out or "[]"):
-        when = _stamp_time(entry.get("Name", ""))
+        name = entry.get("Name", "")
+        when = _stamp_time(name)
+        match = _STAMP.match(name)
+        if match and not match.group(5):
+            # No computer in the name: this came from the old attic, carried
+            # over with the day it was made. Counting its age from that day
+            # would drop it the moment it arrived — before the user had ever
+            # seen it in Backups — so it stays until they remove it.
+            continue
         if when is not None and when < cutoff:
             _run(["purge", f"{_drive_backups(project_name)}/{entry['Name']}"],
                  timeout=600)
@@ -651,8 +766,8 @@ def _absorb_legacy(project_name):
     remove the old folder once it is empty."""
     old = f"{REMOTE}:{DRIVE_FOLDER}/{LEGACY_ATTIC}"
     try:
-        out = _run(["lsjson", "--dirs-only", f"{old}/{project_name}"],
-                   timeout=60)
+        out = _run(["lsjson", "--dirs-only",
+                    f"{old}/{check_name(project_name)}"], timeout=60)
     except DriveError:
         return
     for entry in json.loads(out or "[]"):

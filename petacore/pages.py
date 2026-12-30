@@ -4,6 +4,7 @@ import os
 import posixpath
 import re
 import shutil
+import sys
 import threading
 import time
 
@@ -11,7 +12,9 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gio, GLib, Gtk, Pango  # noqa: E402
+from gi.repository import (Adw, Gdk, Gio, GLib, Graphene, Gtk,  # noqa: E402
+                           Pango)
+from . import gtkplain  # noqa: E402,F401 - plain text everywhere
 
 try:
     gi.require_version("Vte", "3.91")
@@ -31,9 +34,10 @@ except (ValueError, ImportError):
     WebKit = None
     HAVE_WEBKIT = False
 
-from . import debbuild, detect  # noqa: E402
+from . import debbuild, detect, sitearchive  # noqa: E402
+from .gdrive import describe_error as drive_error_text  # noqa: E402
 from .config import config  # noqa: E402
-from .i18n import translator as _  # noqa: E402
+from .i18n import ltr, translator as _  # noqa: E402
 from .snapshots import SnapshotManager  # noqa: E402
 from .util import human_size, run_async  # noqa: E402
 
@@ -1043,7 +1047,7 @@ class ProjectPage(Gtk.Box):
     def _drive_connected(self, error, project):
         from . import gdrive
         if error or not gdrive.connected():
-            self.window.toast(f"{_('drive_failed')}: {error or ''}")
+            self.window.toast(drive_error_text(error))
             return
         self.window.toast(_("gdrive_connected"))
         self.window.import_drive_projects(auto=True)
@@ -1110,18 +1114,13 @@ class ProjectPage(Gtk.Box):
         dialog.set_default_response("pull")
 
         def responded(_d, response):
-            from . import gdrive
             if response == "send":
                 config.set_project_field(project["path"], "drive_skip_rev",
                                          state.get("rev"))
                 self._start_drive_sync(project, secret, confirmed=True)
             elif response == "pull":
-                self.window.begin_operation(_("op_drive"))
-                run_async(lambda: gdrive.pull_project(project["name"],
-                                                      project["path"]),
-                          lambda r, e: (self.window._pulled_by_hand(project,
-                                                                    e),
-                                        self.refresh()))
+                # the password already given for the upload opens it
+                self.window.pull_by_hand(project, secret)
         dialog.connect("response", responded)
         dialog.present()
 
@@ -1166,13 +1165,12 @@ class ProjectPage(Gtk.Box):
             self._set_drive_busy(True)
             self.drive_progress.set_visible(False)
             if error:
-                msg = _("rclone_missing") if str(error) == "rclone-missing" \
-                    else f"{_('drive_failed')}: {error}"
-                self.window.toast(msg)
+                self.window.toast(drive_error_text(error))
             else:
                 self.window.toast(_("drive_done", p=target))
 
         def work():
+            _archive_first(project)
             if crypto.is_encrypted(project):
                 # Encrypted upload: the copy on Drive is unreadable, while
                 # the folder on this machine stays plain source code.
@@ -3685,6 +3683,10 @@ class KeysPage(Gtk.Box):
         sync_keys.connect("clicked", self._on_sync_keys)
         bar.append(sync_keys)
         self._sync_keys_btn = sync_keys
+        # named after where it goes, every time the page comes into view —
+        # the choice can change in Settings while the page is kept
+        self.connect("map", lambda *a: _cloud_button(
+            sync_keys, "sync_keys_only", "sync_keys_nc"))
         refresh = Gtk.Button(icon_name="view-refresh-symbolic",
                              tooltip_text=_("refresh"), css_classes=["flat"])
         refresh.connect("clicked", lambda *a: self.refresh())
@@ -3760,23 +3762,22 @@ class KeysPage(Gtk.Box):
 
     def _on_sync_keys(self, _btn):
         """Upload just the public keys — project files are left alone."""
-        from . import gdrive
+        from . import gdrive, ncsync
         project = config.active_project()
-        if not project:
+        if not project or not _cloud_ready(self.window):
             return
-        if not (gdrive.available() and gdrive.connected()):
-            self.window.toast(_("not_logged_in"))
-            return
+        on_nc = ncsync.provider() == "nextcloud"
         self._sync_keys_btn.set_sensitive(False)
         self.window.begin_operation(_("op_keys"))
 
         def done(count, error):
             self.window.end_operation()
             self._sync_keys_btn.set_sensitive(True)
-            self.window.toast(f"{_('drive_failed')}: {error}" if error
+            self.window.toast(_cloud_error(error) if error
                               else _("sync_keys_done", n=count or 0))
 
-        run_async(lambda: gdrive.push_public_keys(project["name"]), done)
+        push = ncsync.push_public_keys if on_nc else gdrive.push_public_keys
+        run_async(lambda: push(project["name"]), done)
 
     def _on_create(self, _btn):
         from .dialogs import GpgKeyDialog
@@ -5155,6 +5156,8 @@ class UpdatesPage(Gtk.Box):
         sync_plans.connect("clicked", self._on_sync_plans)
         bar.append(sync_plans)
         self._sync_plans_btn = sync_plans
+        self.connect("map", lambda *a: _cloud_button(
+            sync_plans, "sync_plans_only", "sync_plans_nc"))
         refresh = Gtk.Button(icon_name="view-refresh-symbolic",
                              tooltip_text=_("refresh"), css_classes=["flat"])
         refresh.connect("clicked", lambda *a: self.refresh())
@@ -5278,13 +5281,12 @@ class UpdatesPage(Gtk.Box):
     # -- actions ----------------------------------------------------------------
     def _on_sync_plans(self, _btn):
         """Two-way sync of just the plans — project files are left alone."""
-        from . import gdrive, plans
+        from . import ncsync, plans
         project = config.active_project()
-        if not project:
+        if not project or not _cloud_ready(self.window):
             return
-        if not (gdrive.available() and gdrive.connected()):
-            self.window.toast(_("not_logged_in"))
-            return
+        done_key = "sync_plans_done_nc" if ncsync.provider() == \
+            "nextcloud" else "sync_plans_done"
         self._sync_plans_btn.set_sensitive(False)
         self.window.begin_operation(_("op_plans"))
 
@@ -5292,13 +5294,12 @@ class UpdatesPage(Gtk.Box):
             self.window.end_operation()
             self._sync_plans_btn.set_sensitive(True)
             if error:
-                self.window.toast(f"{_('drive_failed')}: {error}")
+                self.window.toast(_cloud_error(error))
             else:
-                self.window.toast(_("sync_plans_done", n=count or 0))
+                self.window.toast(_(done_key, n=count or 0))
                 self.refresh()
 
-        run_async(lambda: plans.sync_with_drive(project["path"],
-                                                project["name"]), done)
+        run_async(lambda: plans.sync(project["path"], project["name"]), done)
 
     def _on_add(self, _btn):
         self._plan_dialog(None)
@@ -6645,14 +6646,8 @@ class LiveServerPage(Gtk.Box):
                     "live_server_lan_url", u=f"http://{lan_ip}:{self.port}/"))
                 self.lan_label.set_visible(True)
 
-        import subprocess
-        import sys
         try:
-            self.proc = subprocess.Popen(
-                [sys.executable, "-m", "petacore.liveserve", root,
-                 "--port", str(self.port), "--host", host],
-                cwd=root, stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL)
+            self.proc = liveserve.launch(root, self.port, host)
         except OSError as e:
             self.window.toast(str(e))
             return
@@ -6859,96 +6854,119 @@ def _terminate(proc):
 
 
 # --------------------------------------------------------------------------- #
-# Overview — the project at a glance, on a soft dark gradient
+# Overview — the project at a glance, set like a page of the Petacomm site
 # --------------------------------------------------------------------------- #
-_PAINT_PROVIDERS = []
+class LanguageBar(Gtk.Widget):
+    """The language mix as one flat bar, every share drawn to its true width.
 
-
-def _paint(widget, colour, radius=0):
-    """Give a widget a solid colour without a drawing context.
-
-    Cairo is an optional dependency on some systems, and a missing
-    python3-cairo used to fill the log with draw-callback errors — plain CSS
-    has no such requirement.
+    Drawn with the toolkit's own snapshot rather than cairo, which is an
+    optional dependency on some systems. Boxes with a minimum width were
+    used here once, and they gave a language of three per cent a fifth of
+    the bar.
     """
-    css = (f"* {{ background-color: {colour};"
-           f" border-radius: {radius}px; }}").encode()
-    provider = Gtk.CssProvider()
-    provider.load_from_data(css)
-    widget.get_style_context().add_provider(
-        provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
-    _PAINT_PROVIDERS.append(provider)      # keep it alive
 
+    def __init__(self, shares, height, width=-1):
+        super().__init__(accessible_role=Gtk.AccessibleRole.PRESENTATION)
+        self._shares = []
+        for colour, percent in shares:
+            rgba = Gdk.RGBA()
+            rgba.parse(colour)
+            self._shares.append((rgba, percent))
+        self.set_size_request(width, height)
 
-OS_ICONS = {"Linux": "os-linux", "Windows": "os-windows",
-            "Web": "os-web",
-            "macOS": "os-apple", "Cross-platform": "os-cross"}
-
-
-def _asset(name, size=24):
-    """A vector icon from brand-icons, sized for the interface."""
-    path = os.path.join(os.path.dirname(__file__), "brand-icons",
-                        name + ".svg")
-    if os.path.isfile(path):
-        # The one-colour icons are drawn light, for the dark share card.
-        # In a light window they take the text colour instead, or they
-        # would all but vanish against the background.
-        if not Adw.StyleManager.get_default().get_dark():
-            try:
-                from gi.repository import Gdk
-                with open(path, encoding="utf-8") as f:
-                    svg = f.read().replace("#e6e6e6", "#3d3846")
-                texture = Gdk.Texture.new_from_bytes(
-                    GLib.Bytes.new(svg.encode("utf-8")))
-                image = Gtk.Image.new_from_paintable(texture)
-                image.set_pixel_size(size)
-                return image
-            except (GLib.Error, OSError):
-                pass
-        image = Gtk.Image.new_from_file(path)
-        image.set_pixel_size(size)
-        return image
-    return Gtk.Image(icon_name="image-missing-symbolic", pixel_size=size)
+    def do_snapshot(self, snapshot):
+        width, height = self.get_width(), self.get_height()
+        mirrored = self.get_direction() == Gtk.TextDirection.RTL
+        x = 0.0
+        for rgba, percent in self._shares:
+            part = min(width * percent / 100.0, width - x)
+            if part <= 0:
+                continue
+            left = width - x - part if mirrored else x
+            snapshot.append_color(
+                rgba, Graphene.Rect().init(left, 0, part, height))
+            x += part
 
 
 class OverviewPage(Gtk.Box):
-    """Project identity, what it is made of, and the shareable card."""
+    """Project identity, what it is made of, and the shareable card.
+
+    Laid out the way the Petacomm site sets an article: a narrow column
+    that says what a section is, a wide one that holds it, and a thin line
+    between sections. Every colour comes from the theme, so the page is
+    white in a light window and dark in a dark one.
+    """
+
+    # Below this width the two columns no longer fit side by side.
+    NARROW = "max-width: 600sp"
 
     def __init__(self, window):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self.window = window
         self._data = None
+        self._sections = []
+        self._narrow = False
         self.add_css_class("petacore-overview")
 
-        self.body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=26,
-                            margin_top=48, margin_bottom=48,
-                            margin_start=40, margin_end=40,
-                            halign=Gtk.Align.CENTER,
-                            hexpand=True)
-        self.body.set_size_request(720, -1)
+        self.body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        clamp = Adw.Clamp(maximum_size=1040, tightening_threshold=900,
+                          child=self.body, margin_top=44, margin_bottom=44,
+                          margin_start=36, margin_end=36)
 
-        scroller = _scrolled(self.body)
-        scroller.add_css_class("petacore-overview")
-        self.append(scroller)
+        bin_ = Adw.BreakpointBin(child=_scrolled(clamp), vexpand=True,
+                                 width_request=300, height_request=200)
+        narrow = Adw.Breakpoint.new(
+            Adw.BreakpointCondition.parse(self.NARROW))
+        narrow.connect("apply", lambda _b: self._set_narrow(True))
+        narrow.connect("unapply", lambda _b: self._set_narrow(False))
+        bin_.add_breakpoint(narrow)
+        self.append(bin_)
         self.refresh()
 
     # -- helpers ---------------------------------------------------------------
     def _clear(self):
+        self._sections = []
         while (child := self.body.get_first_child()) is not None:
             self.body.remove(child)
 
     @staticmethod
-    def _card(icon_name, value, label):
-        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
-                       css_classes=["petacore-card"], hexpand=True)
-        top = Gtk.Box(spacing=10)
-        top.append(_asset(icon_name, 20))
-        top.append(Gtk.Label(label=value, xalign=0,
-                             css_classes=["petacore-card-value"]))
-        card.append(top)
-        card.append(Gtk.Label(label=label, xalign=0,
-                              css_classes=["petacore-card-label"]))
-        return card
+    def _text(text, *classes):
+        return Gtk.Label(label=text, xalign=0, wrap=True,
+                         wrap_mode=Pango.WrapMode.WORD_CHAR,
+                         css_classes=list(classes))
+
+    def _section(self, label, note, content):
+        """One row of the page: what it is on the left, the thing itself on
+        the right. `note` is the short value under the label."""
+        aside = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
+                        valign=Gtk.Align.START)
+        aside.append(self._text(label, "petacore-label"))
+        if note:
+            aside.append(self._text(note, "petacore-note"))
+        content.set_hexpand(True)
+        content.set_valign(Gtk.Align.START)
+
+        grid = Gtk.Grid(column_homogeneous=True, column_spacing=24,
+                        row_spacing=18, css_classes=["petacore-row"])
+        self._place(grid, aside, content)
+        self._sections.append((grid, aside, content))
+        self.body.append(grid)
+
+    def _place(self, grid, aside, content):
+        """A quarter and three quarters; one above the other when narrow."""
+        if self._narrow:
+            grid.attach(aside, 0, 0, 4, 1)
+            grid.attach(content, 0, 1, 4, 1)
+        else:
+            grid.attach(aside, 0, 0, 1, 1)
+            grid.attach(content, 1, 0, 3, 1)
+
+    def _set_narrow(self, narrow):
+        self._narrow = narrow
+        for grid, aside, content in self._sections:
+            grid.remove(aside)
+            grid.remove(content)
+            self._place(grid, aside, content)
 
     # -- build ------------------------------------------------------------------
     def refresh(self):
@@ -6957,186 +6975,506 @@ class OverviewPage(Gtk.Box):
         self._clear()
         if not project:
             return
-        placeholder = Gtk.Label(label=_("analysing"),
-                                css_classes=["petacore-hero-sub"])
-        self.body.append(placeholder)
+        self.body.append(self._text(_("analysing"), "petacore-lead"))
         run_async(lambda: stats.analyse(project["path"]),
                   lambda data, error: self._render(project, data, error))
 
     def _render(self, project, data, error):
-        from . import sharecard
         self._clear()
         if error or not data:
-            self.body.append(Gtk.Label(label=str(error or ""),
-                                       css_classes=["petacore-hero-sub"]))
+            self.body.append(self._text(str(error or ""), "petacore-lead"))
             return
         self._data = data
+        self._section(_("stat_platform"),
+                      data["platform"].replace(" / ", "\n"),
+                      self._text(project["name"], "petacore-title"))
+        self._section(_("stat_size"), human_size(data["bytes"]),
+                      self._figures(data))
+        if data["languages"]:
+            self._section(_("language_mix"), None,
+                          self._languages(data["languages"][:8]))
+        self._section(_("share_card"), None, self._share())
 
-        # -- hero -------------------------------------------------------------
-        hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
-                       halign=Gtk.Align.CENTER)
-        logo_path = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-            "data", "icons", "128x128", "io.petacore.Petacore.png")
-        if os.path.isfile(logo_path):
-            logo = Gtk.Image.new_from_file(logo_path)
-            logo.set_pixel_size(72)
-            logo.set_halign(Gtk.Align.CENTER)
-            hero.append(logo)
-        hero.append(Gtk.Label(label=project["name"],
-                              css_classes=["petacore-hero-strong"],
-                              halign=Gtk.Align.CENTER))
-        hero.append(Gtk.Label(
-            label=_("stat_platform") + ": " + data["platform"],
-            css_classes=["petacore-hero-sub"], halign=Gtk.Align.CENTER))
-        self.body.append(hero)
+    def _figures(self, data):
+        row = Gtk.Box(homogeneous=True, spacing=24)
+        for value, label in (
+                (f'{data["lines"]:,}'.replace(",", "\u202f"),
+                 _("stat_lines")),
+                (stats_human(data["characters"]), _("stat_chars")),
+                (f'{data["files"]:,}'.replace(",", "\u202f"),
+                 _("stat_files"))):
+            figure = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            figure.append(Gtk.Label(label=value, xalign=0,
+                                    css_classes=["petacore-figure"]))
+            figure.append(self._text(label, "petacore-note"))
+            row.append(figure)
+        return row
 
-        # -- platform chips, one box per system --------------------------------
-        chips = Gtk.Box(spacing=12, halign=Gtk.Align.CENTER)
-        for name in [part.strip() for part in data["platform"].split("/")]:
-            chip = Gtk.Box(spacing=10, css_classes=["petacore-chip"])
-            chip.append(_asset(OS_ICONS.get(name, "os-cross"), 22))
-            chip.append(Gtk.Label(label=name,
-                                  css_classes=["petacore-chip-label"]))
-            chips.append(chip)
-        self.body.append(chips)
+    @staticmethod
+    def _languages(languages):
+        from . import sharecard
+        colours = [sharecard.colour_for(item["language"], index)
+                   for index, item in enumerate(languages)]
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        bar = LanguageBar([(colour, item["percent"]) for colour, item
+                           in zip(colours, languages)], 10)
+        bar.add_css_class("petacore-track")
+        bar.set_margin_top(6)
+        bar.set_margin_bottom(10)
+        box.append(bar)
+        for colour, item in zip(colours, languages):
+            row = Gtk.Box(spacing=12, css_classes=["petacore-item"])
+            mark = LanguageBar([(colour, 100)], 10, 10)
+            mark.set_valign(Gtk.Align.CENTER)
+            row.append(mark)
+            row.append(Gtk.Label(label=item["language"], xalign=0,
+                                 hexpand=True))
+            row.append(Gtk.Label(
+                label=ltr(sharecard.format_percent(item["percent"])),
+                css_classes=["petacore-note", "numeric"]))
+            box.append(row)
+        return box
 
-        # -- stat cards ---------------------------------------------------------
-        grid = Gtk.Grid(column_spacing=14, row_spacing=14,
-                        column_homogeneous=True)
-        cards = [
-            ("stat-lines", f'{data["lines"]:,}'.replace(",", " "),
-             _("stat_lines")),
-            ("stat-chars", stats_human(data["characters"]), _("stat_chars")),
-            ("stat-files", str(data["files"]), _("stat_files")),
-        ]
-        for index, (icon, value, label) in enumerate(cards):
-            grid.attach(self._card(icon, value, label),
-                        index % 3, index // 3, 1, 1)
-        self.body.append(grid)
-
-        # -- language mix --------------------------------------------------------
-        mix = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10,
-                      css_classes=["petacore-card"])
-        mix.append(Gtk.Label(label=_("language_mix").upper(), xalign=0,
-                             css_classes=["petacore-section"]))
-        stack_bar = Gtk.Box(spacing=2, height_request=12)
-        for index, item in enumerate(data["languages"][:8]):
-            colour = sharecard.colour_for(item["language"], index)
-            segment = Gtk.Box(hexpand=True)
-            segment.set_size_request(max(4, int(item["percent"] * 4)), 12)
-            _paint(segment, colour, radius=6)
-            stack_bar.append(segment)
-        mix.append(stack_bar)
-
-        legend = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE,
-                             max_children_per_line=3, row_spacing=6,
-                             column_spacing=18)
-        for index, item in enumerate(data["languages"][:8]):
-            entry = Gtk.Box(spacing=8)
-            dot = Gtk.Box()
-            dot.set_size_request(12, 12)
-            dot.set_valign(Gtk.Align.CENTER)
-            _paint(dot, sharecard.colour_for(item["language"], index),
-                   radius=6)
-            entry.append(dot)
-            entry.append(Gtk.Label(
-                label=f'{item["language"]}  {item["percent"]}%',
-                css_classes=["petacore-card-label"]))
-            legend.append(entry)
-        mix.append(legend)
-        self.body.append(mix)
-
-        # -- share --------------------------------------------------------------
-        share = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
-                        halign=Gtk.Align.CENTER)
-        share.append(Gtk.Label(label=_("share_hint"),
-                               css_classes=["petacore-hero-sub"],
-                               halign=Gtk.Align.CENTER))
-        buttons = Gtk.Box(spacing=10, halign=Gtk.Align.CENTER)
+    def _share(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+        box.append(self._text(_("share_hint"), "petacore-lead"))
+        # Three shapes of one action: the first is the button, the others
+        # are links beside it, and they wrap when there is no room.
+        buttons = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE,
+                              max_children_per_line=3, column_spacing=8,
+                              row_spacing=8, halign=Gtk.Align.START)
         for shape, key in (("story", "shape_story"),
                            ("square", "shape_square"),
                            ("wide", "shape_wide")):
-            button = Gtk.Button(label=_(key), css_classes=["pill"])
-            if shape == "story":
-                button.add_css_class("suggested-action")
+            button = Gtk.Button(label=_(key), css_classes=[
+                "petacore-primary" if shape == "story" else "petacore-link"])
             button.connect("clicked", self._on_share, shape)
             buttons.append(button)
-        share.append(buttons)
-        self.body.append(share)
+            # the cell itself is not something to stop at with Tab
+            button.get_parent().set_focusable(False)
+        box.append(buttons)
+        return box
 
-    # -- drawing helpers ---------------------------------------------------------
     # -- export -------------------------------------------------------------------
     def _on_share(self, _btn, shape):
         project = config.active_project()
         if not project or not self._data:
             return
-        # The project's own name may be an internal codename, so it is shown
-        # and editable before anything is written — the card is meant to be
-        # posted publicly.
-        ask = Adw.MessageDialog(transient_for=self.window,
-                                heading=_("share_card"),
-                                body=_("card_name_hint"))
-        entry = Adw.EntryRow(title=_("card_name"), text=project["name"])
-        holder = Gtk.ListBox(css_classes=["boxed-list"],
-                             selection_mode=Gtk.SelectionMode.NONE)
-        holder.append(entry)
-        ask.set_extra_child(holder)
-        ask.add_response("cancel", _("cancel"))
-        ask.add_response("go", _("share_card"))
-        ask.set_response_appearance("go", Adw.ResponseAppearance.SUGGESTED)
-        ask.set_default_response("go")
-        ask.connect("response", lambda _d, r: self._choose_card_file(
-            shape, entry.get_text().strip() or project["name"])
-            if r == "go" else None)
-        ask.present()
-
-    def _choose_card_file(self, shape, display_name):
-        self._card_name = display_name
-        dialog = Gtk.FileDialog(
-            title=_("share_card"),
-            initial_name=f'{display_name}-{shape}.png')
-        png_filter = Gtk.FileFilter()
-        png_filter.set_name("PNG")
-        png_filter.add_pattern("*.png")
-        filters = Gio.ListStore.new(Gtk.FileFilter)
-        filters.append(png_filter)
-        dialog.set_filters(filters)
-        dialog.set_default_filter(png_filter)
-        dialog.save(self.window, None, self._save_card, shape)
-
-    def _save_card(self, dialog, result, shape):
-        from . import sharecard
-        try:
-            gfile = dialog.save_finish(result)
-        except GLib.Error:
-            return
-        if not gfile:
-            return
-        path = gfile.get_path()
-        project = config.active_project()
-        display_name = getattr(self, "_card_name", None) or project["name"]
-        icon = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-            "data", "icons", "256x256", "io.petacore.Petacore.png")
-
-        def work():
-            return sharecard.write_png(
-                path, display_name, self._data, shape,
-                logo_href=icon if os.path.isfile(icon) else None)
-
-        def done(result, error):
-            if isinstance(error, sharecard.PngUnavailable):
-                self.window.toast(_("png_unavailable"))
-            elif error:
-                self.window.toast(str(error))
-            else:
-                self.window.toast(
-                    _("card_saved", p=os.path.basename(result)))
-
-        run_async(work, done)
+        from .dialogs import ShareCardWindow
+        ShareCardWindow(self.window, project["name"], self._data,
+                        shape).present()
 
 
 def stats_human(value):
     from . import stats as _stats
     return _stats.human_count(value)
+
+
+def _cloud_button(button, drive_key, nc_key):
+    """Name a button after the place it sends to."""
+    from . import ncsync
+    key = nc_key if ncsync.provider() == "nextcloud" else drive_key
+    button.set_tooltip_text(_(key))
+    child = button.get_child()
+    if isinstance(child, Adw.ButtonContent):
+        child.set_label(_(key))
+
+
+def _cloud_ready(window) -> bool:
+    """Is the chosen place ready to take something? When it is not, the
+    user is told what to do about it."""
+    from . import gdrive, ncsync
+    if ncsync.provider() == "nextcloud":
+        if ncsync.active():
+            return True
+        window.toast(_("nc_setup_first"))
+        return False
+    if gdrive.available() and gdrive.connected():
+        return True
+    window.toast(_("not_logged_in"))
+    return False
+
+
+def _cloud_error(error):
+    """A failure of either place, as one sentence."""
+    from . import nextcloud
+    if isinstance(error, nextcloud.NextcloudError):
+        from .dialogs import nextcloud_error
+        return nextcloud_error(error)
+    return drive_error_text(error)
+
+
+def _archive_first(project):
+    """Leave a dated archive behind before an upload, if the user asked for
+    one. Never in the way: whatever goes wrong here, the upload still runs,
+    because an archive is a convenience and the upload is the task.
+    """
+    if not sitearchive.on_sync_due(project["path"]):
+        return
+    try:
+        # What an upload replaces is what is worth keeping, so the archive
+        # is taken of Drive's copy as it stands — which Google does on its
+        # own side in seconds, instead of sending the site twice.
+        sitearchive.create(project["path"], project["name"],
+                           note=_("arch_auto_note"), of="drive")
+    except Exception:
+        pass
+
+
+def _nc_key(drive_key, nc_key):
+    """The Nextcloud wording of a sentence when Nextcloud is the place."""
+    from . import ncsync
+    return nc_key if ncsync.provider() == "nextcloud" else drive_key
+
+
+class SiteArchivePage(Gtk.Box):
+    """Dated archives of a website, each its own folder in Google Drive or
+    Nextcloud.
+
+    The web equivalent of the Versions page. A .deb can be kept, signed and
+    re-downloaded years later; a website has nothing of the sort — it is
+    overwritten in place every time it is published. So this page does for
+    a site what the Versions page does for a package: it keeps the dated
+    copies, and can put one back.
+
+    Everything here happens off the main thread, because an archive of a
+    site with media in it is minutes of copying, not milliseconds.
+    """
+
+    def __init__(self, window):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        self.window = window
+        self.project_name = (config.active_project() or {}).get("name", "")
+        # the window matches finished archive work to this page by folder
+        self.project_path = os.path.realpath(
+            (config.active_project() or {}).get("path", "") or "")
+
+        self.stack = Gtk.Stack(
+            vexpand=True,
+            transition_type=Gtk.StackTransitionType.CROSSFADE,
+            transition_duration=180)
+        self.append(self.stack)
+
+        loading = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                          valign=Gtk.Align.CENTER)
+        loading.append(Gtk.Spinner(spinning=True, width_request=28,
+                                   height_request=28))
+        self._loading_label = Gtk.Label(label=_("arch_loading"),
+                                        css_classes=["dim-label"])
+        loading.append(self._loading_label)
+        self.stack.add_named(loading, "loading")
+
+        self.refresh()
+
+    # -- loading ------------------------------------------------------------
+    def refresh(self):
+        project = config.active_project() or {}
+        if not project:
+            return
+        if not sitearchive.connected():
+            self._offline()
+            return
+        self._loading_label.set_label(_("arch_loading"))
+        self.stack.set_visible_child_name("loading")
+        name = project["name"]
+        run_async(lambda: sitearchive.list_archives(name), self._show)
+
+    def _offline(self):
+        self._replace(Adw.StatusPage(
+            icon_name="folder-remote-symbolic",
+            title=_(_nc_key("arch_need_drive_title", "arch_need_nc_title")),
+            description=_(_nc_key("arch_need_drive", "arch_need_nc"))))
+
+    def _replace(self, child):
+        old = self.stack.get_child_by_name("list")
+        if old is not None:
+            self.stack.remove(old)
+        self.stack.add_named(child, "list")
+        self.stack.set_visible_child_name("list")
+
+    def _show(self, archives, error):
+        if error:
+            self.window.toast(_("arch_failed", error=str(error)))
+            archives = []
+        project = config.active_project() or {}
+        page = Adw.PreferencesPage()
+        page.add(self._maker(project))
+        if archives:
+            page.add(self._history(project, archives))
+        else:
+            empty = Adw.PreferencesGroup()
+            row = Adw.ActionRow(title=_("arch_empty_title"),
+                                subtitle=_(_nc_key("arch_empty",
+                                                   "arch_empty_nc")))
+            row.set_subtitle_lines(3)
+            row.add_prefix(Gtk.Image(icon_name="document-open-recent-symbolic"))
+            empty.add(row)
+            page.add(empty)
+        page.add(self._settings())
+        self._replace(page)
+
+    # -- making a new one ---------------------------------------------------
+    def _maker(self, project):
+        from . import gdrive, ncsync
+        group = Adw.PreferencesGroup(title=_("arch_head"),
+                                     description=_(_nc_key("arch_intro",
+                                                         "arch_intro_nc")))
+        self.note = Adw.EntryRow(title=_("arch_note"))
+        # Adw.EntryRow has no length limit of its own, and the label becomes
+        # part of a folder name, so it is held to the same length here as
+        # sitearchive would cut it to anyway.
+        self.note.connect("changed", self._trim)
+        self.note.connect("entry-activated", lambda *a: self._create())
+        group.add(self.note)
+
+        hint = Adw.ActionRow(subtitle=_("arch_note_hint"),
+                             css_classes=["property"])
+        hint.add_prefix(Gtk.Image(icon_name="dialog-information-symbolic"))
+        group.add(hint)
+
+        if ncsync.provider() == "nextcloud":
+            from . import nextcloud
+            where_text = _("arch_where_nc", path=f"{nextcloud.folder()}/"
+                                                 f"{nextcloud.SYSTEM_FOLDER}/"
+                                                 f"{sitearchive.ARCHIVES}/"
+                                                 f"{project.get('name', '')}")
+        else:
+            where_text = _("arch_where", path=f"{gdrive.DRIVE_FOLDER}/"
+                                             f"{gdrive.SYSTEM_FOLDER}/"
+                                             f"{sitearchive.ARCHIVES}/"
+                                             f"{project.get('name', '')}")
+        where = Adw.ActionRow(title=where_text, css_classes=["property"])
+        where.add_prefix(Gtk.Image(icon_name="folder-symbolic"))
+        where.set_subtitle_lines(2)
+        group.add(where)
+
+        self.make = Gtk.Button(label=_("arch_new"), halign=Gtk.Align.CENTER,
+                               margin_top=14,
+                               css_classes=["suggested-action", "pill"])
+        self.make.connect("clicked", lambda *a: self._create())
+        group.add(self.make)
+
+        self.progress = Gtk.ProgressBar(visible=False, margin_top=10,
+                                        show_text=True)
+        group.add(self.progress)
+        self.going = Gtk.Label(label=_("arch_goes_on"), visible=False,
+                               wrap=True, margin_top=6, xalign=0.5,
+                               css_classes=["dim-label", "caption"])
+        group.add(self.going)
+
+        # What the next archive would copy, measured in the background so a
+        # large site does not hold the page up while it is counted.
+        self.measure = Adw.ActionRow(css_classes=["property"], visible=False)
+        self.measure.add_prefix(Gtk.Image(
+            icon_name="document-properties-symbolic"))
+        group.add(self.measure)
+        path = project.get("path", "")
+        if path:
+            name = project.get("name", "")
+            run_async(lambda: sitearchive.preview(path, name), self._measured)
+
+        # An archive already running keeps its progress here, even though
+        # this page was built after it started.
+        running = sitearchive.job_for(project.get("path", ""))
+        if running is not None:
+            self._follow(running)
+        return group
+
+    @staticmethod
+    def _trim(row):
+        text = row.get_text()
+        if len(text) > sitearchive.MAX_NOTE:
+            row.set_text(text[:sitearchive.MAX_NOTE])
+
+    def _measured(self, data, error):
+        if error or not data or not data.get("files"):
+            return
+        self.measure.set_title(_("arch_next"))
+        size = _("arch_size", n=data["files"], size=human_size(data["bytes"]))
+        quick = _(_nc_key("arch_quick", "arch_quick_nc"))
+        self.measure.set_subtitle(size + ("\n" + quick
+                                          if data.get("quick") else ""))
+        self.measure.set_subtitle_lines(3)
+        self.measure.set_visible(True)
+
+    def _create(self):
+        """Start the archive and let go of it.
+
+        The work belongs to the window from here on, so changing page or
+        project does not stop it and the toast still arrives. This page
+        only draws the progress while it happens to be on screen.
+        """
+        project = config.active_project()
+        if not project or sitearchive.job_for(project["path"]):
+            return
+        job = self.window.start_archive(project, self.note.get_text())
+        self.note.set_text("")
+        self._follow(job)
+
+    def _follow(self, job):
+        self.make.set_sensitive(False)
+        self.progress.set_visible(True)
+        self.progress.set_text(_("arch_working"))
+        self.going.set_visible(True)
+        GLib.timeout_add(400, self._tick, job)
+
+    def _tick(self, job):
+        if self.get_parent() is None:        # the page went away; the
+            return False                     # window is still watching
+        if not job.done:
+            self.progress.set_fraction(job.percent / 100)
+            return True
+        self.progress.set_visible(False)
+        self.going.set_visible(False)
+        self.make.set_sensitive(True)
+        return False
+
+    # -- what is already there ----------------------------------------------
+    def _history(self, project, archives):
+        group = Adw.PreferencesGroup(title=_("arch_library"))
+        for item in archives:
+            group.add(self._row(project, item))
+        return group
+
+    def _row(self, project, item):
+        # An archive the user labelled is known by its label, with the day
+        # beneath it; one taken without a label is known by its day and
+        # time, which is all it has.
+        when = _when(item)
+        bits = [when] if item["note"] else []
+        bits.append(_("arch_size", n=item["files"],
+                      size=human_size(item["bytes"])))
+        if item.get("host"):
+            bits.append(_("arch_from", host=item["host"]))
+        row = Adw.ActionRow(title=item["note"] or when,
+                            subtitle=" · ".join(bits))
+        row.add_prefix(Gtk.Image(icon_name="folder-documents-symbolic"))
+        for icon, tip, handler in (
+                ("edit-undo-symbolic", _("arch_restore"), self._ask_restore),
+                ("folder-download-symbolic", _("arch_download"),
+                 self._download),
+                ("user-trash-symbolic", _("arch_remove"), self._ask_remove)):
+            button = Gtk.Button(icon_name=icon, tooltip_text=tip,
+                                valign=Gtk.Align.CENTER,
+                                css_classes=["flat"])
+            button.connect("clicked",
+                           lambda *a, h=handler, i=item: h(project, i))
+            row.add_suffix(button)
+        return row
+
+    def _label(self, item):
+        return item["note"] or item["id"]
+
+    def _ask_restore(self, project, item):
+        dialog = Adw.MessageDialog(
+            transient_for=self.window,
+            heading=_("arch_restore_q", name=self._label(item)),
+            body=_("arch_restore_body"))
+        dialog.add_response("cancel", _("cancel"))
+        dialog.add_response("go", _("arch_restore"))
+        dialog.set_response_appearance("go",
+                                       Adw.ResponseAppearance.SUGGESTED)
+        dialog.connect("response", lambda _d, r: r == "go"
+                       and self._restore(project, item))
+        dialog.present()
+
+    def _restore(self, project, item):
+        # Held by the window like an archive being taken, so it finishes
+        # and reports even if the user leaves this page meanwhile.
+        job = self.window.start_archive(project, self._label(item),
+                                        kind="restore", ident=item["id"])
+        self._follow(job)
+
+    def _download(self, project, item):
+        dest = GLib.get_user_special_dir(
+            GLib.UserDirectory.DIRECTORY_DOWNLOAD) or os.path.expanduser("~")
+
+        job = self.window.start_archive(project, self._label(item),
+                                        kind="download", ident=item["id"],
+                                        dest=dest)
+        self._follow(job)
+
+    def _ask_remove(self, project, item):
+        dialog = Adw.MessageDialog(
+            transient_for=self.window,
+            heading=_("arch_remove_q", name=self._label(item)),
+            body=_(_nc_key("arch_remove_body", "arch_remove_body_nc")))
+        dialog.add_response("cancel", _("cancel"))
+        dialog.add_response("go", _("arch_remove"))
+        dialog.set_response_appearance("go",
+                                       Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.connect("response", lambda _d, r: r == "go"
+                       and self._remove(project, item))
+        dialog.present()
+
+    def _remove(self, project, item):
+        def done(_value, error):
+            if error:
+                self.window.toast(_("arch_failed",
+                                    error=_archive_error(error)))
+            else:
+                self.window.toast(_("arch_removed"))
+            self.refresh()
+        run_async(lambda: sitearchive.remove(project["name"], item["id"]),
+                  done)
+
+    # -- the two settings that belong to this page --------------------------
+    def _settings(self):
+        group = Adw.PreferencesGroup()
+        on_sync = Adw.SwitchRow(title=_(_nc_key("arch_on_sync",
+                                                "arch_on_sync_nc")),
+                                subtitle=_(_nc_key("arch_on_sync_hint",
+                                                   "arch_on_sync_nc_hint")),
+                                active=bool(config.get(
+                                    "site_archive_on_sync")))
+        on_sync.connect("notify::active", lambda row, *a: config.set(
+            "site_archive_on_sync", row.get_active()))
+        group.add(on_sync)
+
+        keep = [0, 5, 10, 25, 50]
+        labels = [_("arch_keep_all")] + [_("arch_keep_n", n=n)
+                                         for n in keep[1:]]
+        row = Adw.ComboRow(title=_("arch_keep"),
+                           subtitle=_("arch_keep_hint"),
+                           model=Gtk.StringList.new(labels))
+        current = config.get("site_archive_keep") or 0
+        row.set_selected(keep.index(current) if current in keep else 0)
+        row.connect("notify::selected", lambda r, *a: config.set(
+            "site_archive_keep", keep[r.get_selected()]))
+        group.add(row)
+        return group
+
+
+def _when(item):
+    """An archive's moment, in the user's own words: "Today 15:12:34"."""
+    from .gdrive import backup_day
+    if not item["time"]:
+        return item["id"]
+    return (backup_day(item["time"]) + " "
+            + time.strftime("%H:%M:%S", time.localtime(item["time"])))
+
+
+def _archive_error(error):
+    """An rclone, Nextcloud or Petacore failure, in the user's own words
+    where there is a word for it."""
+    from . import nextcloud
+    if isinstance(error, nextcloud.NextcloudError):
+        from .dialogs import nextcloud_error
+        return nextcloud_error(error)
+    on_nc = _nc_key("", "nc") == "nc"
+    nc_words = {"not-connected": "nc_setup_first",
+                "encrypted": "arch_err_crypt_nc",
+                "not-on-drive": "arch_err_not_on_nc"}
+    if on_nc and str(error) in nc_words:
+        return _(nc_words[str(error)])
+    known = {"not-connected": "arch_err_conn", "empty": "arch_err_empty",
+             "no-folder": "arch_err_empty", "bad-id": "arch_err_bad_id",
+             "encrypted": "arch_err_crypt",
+             "not-on-drive": "arch_err_not_on_drive",
+             "bad-name": "drive_bad_name", "rclone-missing": "rclone_missing"}
+    key = known.get(str(error))
+    if key:
+        return _(key)
+    # rclone's own words go to the terminal, not into the window
+    print(f"petacore: site archive: {error}", file=sys.stderr)
+    return _("nc_err_other" if on_nc else "arch_err_other")

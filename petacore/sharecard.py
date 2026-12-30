@@ -38,16 +38,17 @@ LANGUAGE_COLOURS = {
 FALLBACK_COLOURS = ["#8ab4f8", "#f28b82", "#fdd663", "#81c995", "#c58af9",
                     "#78d9ec", "#ffa26b"]
 
-# The card itself uses a flat, high-contrast palette instead, so the bar
-# reads clearly at story size on a phone screen.
-BAR_COLOURS = ["#ffffff", "#5b3f9d", "#9a9a9a", "#3daee9", "#c58af9",
-               "#f5a623", "#81c995"]
+# The card itself uses a flat palette of its own instead: some brand colours
+# are nearly as dark as the card, and would vanish on a phone screen.
+BAR_COLOURS = ["#9341cf", "#ffffff", "#9a9a9a", "#626262"]
 
 FONT = "Ubuntu, Ubuntu Sans, sans-serif"
 
 BG = "#1a1a1a"
 TEXT = "#ffffff"
 DIM = "#b5b5b5"
+LINE = "#474747"           # the thin lines between sections
+TRACK = "#303030"          # what is left of the bar: every other language
 
 
 def colour_for(language, index):
@@ -121,160 +122,272 @@ def _icon_path(folder, name):
     return candidate if os.path.isfile(candidate) else None
 
 
-def build_svg(project_name: str, data: dict, shape: str = "story",
-              logo_href: str = None) -> str:
+def _text_width(text, size):
+    """Roughly how wide a line of light Ubuntu is. Nothing here can measure
+    text, so this errs on the wide side: a line that is a little short looks
+    fine, one that runs off the card does not."""
+    total = 0.0
+    for char in str(text):
+        if ord(char) >= 0x2E80:                # Chinese and its neighbours
+            total += 1.0
+        elif "\u0600" <= char <= "\u06ff":     # Arabic runs wide in places
+            total += 0.75
+        elif char in "ilj.,:;|!'()[] \u202f":
+            total += 0.30
+        elif char in "mwMW@%":
+            total += 0.88
+        elif char.isupper():
+            total += 0.68
+        else:
+            total += 0.56
+    return total * size
+
+
+def _wrap(text, size, width):
+    """Break on spaces so that no line is wider than `width`."""
+    lines = []
+    for word in str(text).split():
+        if lines and _text_width(f"{lines[-1]} {word}", size) <= width:
+            lines[-1] += f" {word}"
+        else:
+            lines.append(word)
+    return lines or [""]
+
+
+def _title(name, size, width, max_lines):
+    """The project's name as lines, and the size they fit at. A long name
+    goes onto a second line before it is made any smaller."""
+    while size > 20:
+        lines = _wrap(name, size, width)
+        if len(lines) <= max_lines and all(
+                _text_width(line, size) <= width for line in lines):
+            break
+        size -= 4
+    return lines[:max_lines], size
+
+
+class _Canvas:
+    """Collects the card's parts. Everything is placed from the leading
+    edge, and the whole card mirrors itself for Arabic."""
+
+    def __init__(self, width, height, mirrored):
+        self.width, self.height = width, height
+        self.mirrored = mirrored
+        self.parts = [
+            f'<svg xmlns="http://www.w3.org/2000/svg" '
+            f'xmlns:xlink="http://www.w3.org/1999/xlink" '
+            f'width="{width}" height="{height}" '
+            f'viewBox="0 0 {width} {height}">',
+            f'<rect width="{width}" height="{height}" fill="{BG}"/>']
+
+    def _left(self, x, width):
+        return self.width - x - width if self.mirrored else x
+
+    def rect(self, x, y, width, height, fill):
+        self.parts.append(
+            f'<rect x="{self._left(x, width):.1f}" y="{y:.1f}" '
+            f'width="{width:.1f}" height="{height:.1f}" fill="{fill}"/>')
+
+    def text(self, x, y, text, size, fill=TEXT, end=False, light=False):
+        """`y` is the baseline. `end` sets the text against `x` from the
+        other side, for a column of numbers."""
+        text = str(text)
+        if any("\u0600" <= char <= "\u06ff" for char in text):
+            # read the line from the right, or "161.5 KB" and "Made with
+            # Petacore" come out with their words swapped
+            text = f"\u2067{text}\u2069"
+        self.parts.append(
+            f'<text x="{self._left(x, 0):.1f}" y="{y:.1f}" fill="{fill}" '
+            f'font-family="{FONT}" font-size="{size}" '
+            f'font-weight="{300 if light else 400}" '
+            f'text-anchor="{"end" if end != self.mirrored else "start"}">'
+            f'{_esc(text)}</text>')
+
+    def png(self, path, x, y, size):
+        """A bitmap, embedded: a rasteriser may not follow a link."""
+        import base64
+        try:
+            with open(path, "rb") as f:
+                encoded = base64.b64encode(f.read()).decode("ascii")
+        except OSError:
+            return False
+        self.parts.append(
+            f'<image x="{self._left(x, size):.1f}" y="{y:.1f}" '
+            f'width="{size}" height="{size}" '
+            f'xlink:href="data:image/png;base64,{encoded}"/>')
+        return True
+
+    def svg(self):
+        return "\n".join(self.parts + ["</svg>"])
+
+
+def _draw_figures(canvas, figures, x, y, width, value_size, label_size):
+    """Numbers side by side, each with its name underneath. Returns the
+    height used."""
+    column = width / len(figures)
+    # one size for all of them, small enough for the longest
+    widest = max(_text_width(value, value_size) for value, _label in figures)
+    value_size = int(min(value_size, value_size * (column - 40) / widest))
+    label_size = int(min(label_size, min(
+        label_size * (column - 40) / _text_width(label, label_size)
+        for _value, label in figures)))
+    for index, (value, label) in enumerate(figures):
+        left = x + column * index
+        canvas.text(left, y + value_size * 0.76, value, value_size,
+                    light=True)
+        canvas.text(left, y + value_size * 0.76 + label_size * 1.75, label,
+                    label_size, DIM)
+    return value_size * 0.76 + label_size * 2.0
+
+
+def _draw_languages(canvas, languages, x, y, width, bar, size, columns):
+    """The bar, then a row for each language. Returns the height used."""
+    canvas.rect(x, y, width, bar, TRACK)
+    cursor = x
+    for index, item in enumerate(languages):
+        part = min(width * item["percent"] / 100.0, x + width - cursor)
+        if part > 0:
+            canvas.rect(cursor, y, part, bar, bar_colour(index))
+            cursor += part
+    top = y + bar + size * 0.7
+    row, gap = size * 2.3, size * 2.0
+    column = (width - gap * (columns - 1)) / columns
+    for index, item in enumerate(languages):
+        left = x + (column + gap) * (index % columns)
+        line = top + row * (index // columns)
+        base = line + row / 2 + size * 0.35
+        canvas.rect(left, base - size * 0.68, size * 0.66, size * 0.66,
+                    bar_colour(index))
+        canvas.text(left + size * 1.25, base, item["language"], size)
+        canvas.text(left + column, base, format_percent(item["percent"]),
+                    size, DIM, end=True)
+        if index + columns < len(languages):
+            canvas.rect(left, line + row, column, 2, TRACK)
+    rows = -(-len(languages) // columns)
+    return bar + size * 0.7 + row * rows
+
+
+def build_svg(project_name: str, data: dict, shape: str = "story") -> str:
     """Compose the card. `data` is the dict returned by stats.analyse().
 
-    A designer's template in card-templates/ wins over the built-in layout.
+    A designer's template in card-templates/ wins over the built-in layout,
+    which is the Overview page's: light type, thin lines, one accent. Each
+    part reports the height it took and the next one starts below it, so
+    nothing can land on top of anything else.
     """
     custom = render_template(shape, project_name, data)
     if custom:
         return custom
 
+    from .i18n import is_rtl, translator as _
+    from .util import human_size
     width, height = SIZES.get(shape, SIZES["story"])
-    scale = width / 1080.0 if height >= width else height / 1080.0
-
-    def s(value):
-        return int(value * scale)
-
-    margin = s(110)
-    inner = width - margin * 2
+    canvas = _Canvas(width, height, is_rtl())
     languages = data.get("languages", [])[:4]
-    percent_total = sum(item["percent"] for item in languages) or 1
+    lines = (f'{data.get("lines", 0):,}'.replace(",", "\u202f"),
+             _("stat_lines"))
+    rest = [(stats.human_count(data.get("characters", 0)), _("stat_chars")),
+            (f'{data.get("files", 0):,}'.replace(",", "\u202f"),
+             _("stat_files"))]
+    size = (human_size(data.get("bytes", 0)), _("stat_size"))
 
-    # vertical rhythm, tuned on the 1080x1920 story and scaled from there
-    if height >= width:                       # story / square
-        title_y = int(height * 0.415)
-        label_y = int(height * 0.508)
-        value_y = int(height * 0.552)
-        bar_y = int(height * 0.622)
-        legend_y = int(height * 0.668)
-        caption_y = int(height * 0.684)
-        footer_y = int(height * 0.935)
-    else:                                     # wide
-        title_y = int(height * 0.34)
-        label_y = int(height * 0.50)
-        value_y = int(height * 0.58)
-        bar_y = int(height * 0.68)
-        legend_y = int(height * 0.755)
-        caption_y = int(height * 0.785)
-        footer_y = int(height * 0.92)
+    if shape == "wide":
+        _wide(canvas, project_name, [lines] + rest, languages)
+    elif shape == "square":
+        _square(canvas, project_name, [lines] + rest, languages)
+    else:
+        _story(canvas, project_name, lines, rest + [size], languages)
+    return canvas.svg()
 
-    title_size = s(150)
-    label_size = s(34)
-    value_size = s(78)
-    bar_h = s(46)
-    legend_icon = s(46)
-    legend_size = s(40)
-    caption_size = s(18)
-    footer_size = s(36)
 
-    parts = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" '
-        f'xmlns:xlink="http://www.w3.org/1999/xlink" '
-        f'width="{width}" height="{height}" '
-        f'viewBox="0 0 {width} {height}">',
-        f'<rect width="{width}" height="{height}" fill="{BG}"/>',
-    ]
+def _footer(canvas, x, baseline, size):
+    from .i18n import translator as _
+    mark = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "brand-icons", "petacore.png")
+    side = int(size * 1.9)
+    if canvas.png(mark, x, baseline - size * 0.35 - side / 2, side):
+        x += side + size * 0.6
+    canvas.text(x, baseline, _("card_made_with"), size, DIM)
 
-    # -- project name, centred ------------------------------------------------
-    # A long name would run past both edges, so the title shrinks until it
-    # fits between the margins.
-    estimated_title = len(project_name) * title_size * 0.55
-    if estimated_title > inner:
-        title_size = max(s(46), int(title_size * inner / estimated_title))
-    parts.append(
-        f'<text x="{width // 2}" y="{title_y}" fill="{TEXT}" '
-        f'font-family="{FONT}" font-size="{title_size}" font-weight="300" '
-        f'text-anchor="middle">{_esc(project_name)}</text>')
 
-    # -- the three figures ----------------------------------------------------
-    figures = [
-        ("Lines Of Code", stats.human_count(data.get("lines", 0)), "start",
-         margin),
-        ("Characters", stats.human_count(data.get("characters", 0)),
-         "middle", width // 2),
-        ("Files", str(data.get("files", 0)), "end", width - margin),
-    ]
-    for label, value, anchor, x in figures:
-        parts.append(
-            f'<text x="{x}" y="{label_y}" fill="{TEXT}" '
-            f'font-family="{FONT}" font-size="{label_size}" '
-            f'text-anchor="{anchor}">{_esc(label)}</text>')
-        parts.append(
-            f'<text x="{x}" y="{value_y + value_size // 2}" fill="{TEXT}" '
-            f'font-family="{FONT}" font-size="{value_size}" '
-            f'font-weight="400" text-anchor="{anchor}">{_esc(value)}</text>')
+def _story(canvas, name, lines, rest, languages):
+    """9:16. The apps that show a story lay their own buttons over its top
+    and bottom, so what matters stays between the two."""
+    from .i18n import translator as _
+    x, inner = 96, canvas.width - 192
+    title, title_size = _title(name, 136, inner, 3)
+    hero = min(230, int(230 * inner / max(1, _text_width(lines[0], 230))))
+    # what is drawn, without the space between: it decides that space
+    used = (title_size * (0.92 + 1.1 * (len(title) - 1))
+            + hero * 0.76 + 70 + 126
+            + (72 + 28 + 25 + 83 * len(languages) if languages else 0))
+    top, bottom = 220, 1710
+    gap = max(48, min(100, (bottom - top - used) / (4.8 if languages else 2.8)))
+    y = top
 
-    # -- language bar ---------------------------------------------------------
-    x = margin
-    for index, item in enumerate(languages):
-        segment = int(inner * item["percent"] / percent_total)
-        if index == len(languages) - 1:
-            segment = margin + inner - x          # avoid rounding gaps
-        if segment <= 0:
-            continue
-        parts.append(
-            f'<rect x="{x}" y="{bar_y}" width="{segment}" height="{bar_h}" '
-            f'fill="{bar_colour(index)}"/>')
-        x += segment
+    y += title_size * 0.76
+    for index, line in enumerate(title):
+        if index:
+            y += title_size * 1.1
+        canvas.text(x, y, line, title_size, light=True)
+    y += title_size * 0.16 + gap         # past the tails of g, p and y
+    canvas.rect(x, y, inner, 2, LINE)
+    y += gap
 
-    # -- legend ---------------------------------------------------------------
-    # Listed down the left edge rather than under each bar segment: a
-    # language with a 1% share leaves no room for its own label, and the
-    # entries used to collide.
-    row_h = int(legend_icon * 1.6)
-    row_y = legend_y
-    for index, item in enumerate(languages):
-        icon_file = _icon_path("filetype-icons", item["language"].lower()
-                               .replace("+", "p").replace("#", "sharp"))
-        if icon_file:
-            parts.append(_inline_icon(icon_file, margin,
-                                      row_y - legend_icon, legend_icon))
-        else:
-            radius = legend_icon // 2
-            parts.append(
-                f'<circle cx="{margin + radius}" cy="{row_y - radius}" '
-                f'r="{radius}" fill="{bar_colour(index)}"/>')
+    canvas.text(x - hero * 0.05, y + hero * 0.76, lines[0], hero, light=True)
+    canvas.text(x, y + hero * 0.76 + 66, lines[1], 40, DIM)
+    y += hero * 0.76 + 70 + gap * 0.8
+    y += _draw_figures(canvas, rest, x, y, inner, 76, 34)
 
-        # The percentage is right-aligned against a fixed column so the
-        # language names line up regardless of how long the number is.
-        # The column sits well clear of the icon: a wide glyph such as the
-        # Python logo used to run into the number.
-        percent_right = margin + legend_icon + s(230)
-        parts.append(
-            f'<text x="{percent_right}" y="{row_y - s(8)}" text-anchor="end" '
-            f'fill="{TEXT}" font-family="{FONT}" font-size="{legend_size}">'
-            f'{format_percent(item["percent"])}</text>')
-        parts.append(
-            f'<text x="{percent_right + s(44)}" y="{row_y - s(8)}" '
-            f'fill="{DIM}" font-family="{FONT}" font-size="{legend_size}">'
-            f'{_esc(item["language"])}</text>')
-        row_y += row_h
+    if languages:
+        y += gap
+        canvas.rect(x, y, inner, 2, LINE)
+        y += gap
+        canvas.text(x, y + 30, _("language_mix"), 40)
+        y += 72
+        _draw_languages(canvas, languages, x, y, inner, 28, 36, 1)
+    _footer(canvas, x, 1800, 34)
 
-    # -- footer ---------------------------------------------------------------
-    mark = _icon_path("brand-icons", "petacomm")
-    text_x = margin
-    if mark:
-        mark_w = s(76)
-        parts.append(_inline_icon(mark, margin, footer_y - s(28), mark_w))
-        text_x = margin + mark_w + s(20)
 
-    footer_text = (f"Statics by Petacore, {project_name} app developed "
-                   f"with Petacore")
-    # Long project names would otherwise run off the edge, so the footer is
-    # shrunk to whatever still fits between the mark and the right margin.
-    available = (width - margin) - text_x
-    estimated = len(footer_text) * footer_size * 0.47
-    if estimated > available:
-        footer_size = max(s(20), int(footer_size * available / estimated))
-    parts.append(
-        f'<text x="{text_x}" y="{footer_y}" fill="{TEXT}" '
-        f'font-family="{FONT}" font-size="{footer_size}">'
-        f'{_esc(footer_text)}</text>')
+def _square(canvas, name, figures, languages):
+    x, inner = 80, canvas.width - 160
+    title, title_size = _title(name, 116, inner, 2)
+    y = 88 + title_size * 0.76
+    for index, line in enumerate(title):
+        if index:
+            y += title_size * 1.1
+        canvas.text(x, y, line, title_size, light=True)
+    y += 62
+    canvas.rect(x, y, inner, 2, LINE)
+    y += 54
+    y += _draw_figures(canvas, figures, x, y, inner, 88, 32)
+    if languages:
+        y += 54
+        canvas.rect(x, y, inner, 2, LINE)
+        y += 58
+        _draw_languages(canvas, languages, x, y, inner, 24, 32, 2)
+    _footer(canvas, x, 1000, 28)
 
-    parts.append('</svg>')
-    return "\n".join(parts)
+
+def _wide(canvas, name, figures, languages):
+    """16:9: the name in a narrow column, the numbers in a wide one."""
+    x, aside = 110, 600
+    title, title_size = _title(name, 128, aside, 4)
+    y = 150 + title_size * 0.76
+    for index, line in enumerate(title):
+        canvas.text(x, y + title_size * 1.1 * index, line, title_size,
+                    light=True)
+    _footer(canvas, x, 946, 32)
+
+    left = x + aside + 90
+    inner = canvas.width - x - left
+    y = 150
+    y += _draw_figures(canvas, figures, left, y, inner, 112, 36)
+    if languages:
+        y += 70
+        canvas.rect(left, y, inner, 2, LINE)
+        y += 74
+        _draw_languages(canvas, languages, left, y, inner, 28, 38, 1)
 
 
 # --------------------------------------------------------------------------- #
@@ -413,8 +526,8 @@ def render_template(shape: str, project_name: str, data: dict):
 
 
 def write_svg(path: str, project_name: str, data: dict,
-              shape: str = "story", logo_href: str = None) -> str:
-    svg = build_svg(project_name, data, shape, logo_href)
+              shape: str = "story") -> str:
+    svg = build_svg(project_name, data, shape)
     with open(path, "w", encoding="utf-8") as f:
         f.write(svg)
     return path
@@ -430,31 +543,6 @@ class PngUnavailable(Exception):
     @property
     def svg_path(self):
         return self.args[0] if self.args else ""
-
-def _render_with_qt(svg: str, path: str, width: int, height: int) -> bool:
-    try:
-        from PySide6.QtCore import QByteArray
-        from PySide6.QtGui import QGuiApplication, QImage, QPainter
-        from PySide6.QtSvg import QSvgRenderer
-    except Exception:
-        return False
-    # Qt aborts the whole process if its font machinery is touched without a
-    # QGuiApplication, so this path is only safe once one exists.
-    if QGuiApplication.instance() is None:
-        return False
-    try:
-        renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
-        if not renderer.isValid():
-            return False
-        image = QImage(width, height, QImage.Format_ARGB32)
-        image.fill(0)
-        painter = QPainter(image)
-        renderer.render(painter)
-        painter.end()
-        return bool(image.save(path, "PNG"))
-    except Exception:
-        return False
-
 
 def _render_with_gdkpixbuf(svg: str, path: str, width: int,
                            height: int) -> bool:
@@ -550,11 +638,11 @@ def _render_with_cairosvg(svg: str, path: str, width: int,
 
 
 def write_png(path: str, project_name: str, data: dict,
-              shape: str = "story", logo_href: str = None) -> str:
+              shape: str = "story") -> str:
     """Render the card straight to PNG.
 
     Several rasterisers are tried in turn so this works on a plain GNOME
-    box, a plain KDE box, or anything in between. The SVG is kept next to
+    box, a plain KDE one, or anything in between. The SVG is kept next to
     the PNG only if nothing could rasterise it, so the user is never left
     empty-handed.
     """
@@ -566,9 +654,9 @@ def write_png(path: str, project_name: str, data: dict,
         path = path + ".png"
 
     width, height = SIZES.get(shape, SIZES["story"])
-    svg = build_svg(project_name, data, shape, logo_href)
+    svg = build_svg(project_name, data, shape)
 
-    for renderer in (_render_with_qt, _render_with_rsvg,
+    for renderer in (_render_with_rsvg,
                      _render_with_gdkpixbuf, _render_with_cairosvg):
         if renderer(svg, path, width, height):
             return path

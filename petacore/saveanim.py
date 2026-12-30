@@ -1,8 +1,8 @@
 """The little floppy disk that flies up the screen when Ctrl+Esc saves a file.
 
 It starts small near the bottom, grows as it reaches the middle, then shrinks
-and fades as it leaves the top. The drawing itself is plain vector maths so
-the exact same shape is used by the GTK (Cairo) and Qt (QPainter) builds.
+and fades as it leaves the top. The drawing itself is plain vector maths,
+drawn with Cairo.
 
 Timing helpers return, for a progress value p in 0..1:
     y_fraction   where the disk sits vertically (1 = bottom, 0 = top)
@@ -87,42 +87,3 @@ def draw_cairo(cr, cx, cy, size, opacity):
         cr.fill()
     cr.restore()
 
-
-def draw_qt(painter, cx, cy, size, opacity):
-    """Draw the same floppy with QPainter (Qt build)."""
-    from PySide6.QtCore import QPointF, QRectF
-    from PySide6.QtGui import QColor, QPainterPath
-
-    def col(rgb):
-        c = QColor.fromRgbF(*rgb)
-        c.setAlphaF(opacity)
-        return c
-
-    s = size
-    x0, y0 = cx - s / 2, cy - s / 2
-    r = s * CORNER
-
-    path = QPainterPath()
-    path.moveTo(x0 + r, y0)
-    path.lineTo(x0 + s - r, y0)
-    path.quadTo(QPointF(x0 + s, y0), QPointF(x0 + s, y0 + r))
-    path.lineTo(x0 + s, y0 + s - s * CUT)
-    path.lineTo(x0 + s - s * CUT, y0 + s)
-    path.lineTo(x0 + r, y0 + s)
-    path.quadTo(QPointF(x0, y0 + s), QPointF(x0, y0 + s - r))
-    path.lineTo(x0, y0 + r)
-    path.quadTo(QPointF(x0, y0), QPointF(x0 + r, y0))
-    painter.fillPath(path, col(BODY_RGB))
-
-    painter.fillRect(QRectF(x0 + s * SHUTTER[0], y0 + s * SHUTTER[1],
-                            s * SHUTTER[2], s * SHUTTER[3]), col(SHUTTER_RGB))
-    painter.fillRect(QRectF(x0 + s * SHUTTER_SLOT[0], y0 + s * SHUTTER_SLOT[1],
-                            s * SHUTTER_SLOT[2], s * SHUTTER_SLOT[3]),
-                     col(BODY_RGB))
-    painter.fillRect(QRectF(x0 + s * LABEL[0], y0 + s * LABEL[1],
-                            s * LABEL[2], s * LABEL[3]), col(LABEL_RGB))
-    for i in range(LABEL_LINES):
-        painter.fillRect(
-            QRectF(x0 + s * LABEL_LINE[0],
-                   y0 + s * (LABEL_LINE[1] + i * LABEL_LINE_GAP),
-                   s * LABEL_LINE[2], s * LABEL_LINE[3]), col(LINE_RGB))

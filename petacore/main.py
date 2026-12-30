@@ -20,8 +20,10 @@ class PetacoreApp(Adw.Application):
     def __init__(self):
         super().__init__(application_id=APP_ID,
                          flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
-        from .i18n import start_language
-        _.set_language(start_language(config))
+        from .i18n import apply_direction, start_language
+        language = start_language(config)
+        _.set_language(language)
+        apply_direction(language)          # Arabic mirrors the whole window
         self._add_action("new-project", lambda: self.win.show_new_project())
         self._add_action("preferences", lambda: self.win.show_preferences())
         self._add_action("about", self._show_about)
@@ -91,54 +93,80 @@ class PetacoreApp(Adw.Application):
         label.monospace {
             font-family: "Ubuntu Mono", monospace;
         }
-        /* Overview page: soft dark gradient like the Petacomm site. */
+        /* Overview page: set like an article on the Petacomm site - light
+           type, thin lines, square corners, purple only on the button.
+           Colours follow the theme; nothing here assumes a dark window. */
         .petacore-overview {
-            background-image: radial-gradient(
-                ellipse 140% 90% at 50% 100%,
-                #3d3d3d 0%, #303030 30%, #232323 62%, #1a1a1a 100%);
+            background-color: @view_bg_color;
+            color: @window_fg_color;
         }
-        .petacore-hero-title {
+        .petacore-row {
+            padding: 34px 0;
+            border-top: 1px solid alpha(currentColor, 0.16);
+        }
+        .petacore-row:first-child {
+            padding-top: 0;
+            border-top: none;
+        }
+        .petacore-title {
             font-size: 34pt;
             font-weight: 300;
-            color: #ffffff;
         }
-        .petacore-hero-strong {
-            font-size: 34pt;
-            font-weight: 700;
-            color: #ffffff;
+        .petacore-figure {
+            font-size: 26pt;
+            font-weight: 300;
         }
-        .petacore-hero-sub {
-            font-size: 12pt;
-            color: #b9b9b9;
+        .petacore-lead {
+            font-size: 13pt;
+            color: alpha(currentColor, 0.85);
         }
-        .petacore-card {
-            background-color: rgba(255, 255, 255, 0.045);
-            border: 1px solid rgba(255, 255, 255, 0.08);
-            border-radius: 14px;
-            padding: 16px;
-        }
-        .petacore-card-value {
-            font-size: 24pt;
-            font-weight: 700;
-            color: #ffffff;
-        }
-        .petacore-card-label {
-            font-size: 9pt;
-            color: #9a9a9a;
-        }
-        .petacore-chip {
-            background-color: rgba(255, 255, 255, 0.06);
-            border: 1px solid rgba(255, 255, 255, 0.10);
-            border-radius: 10px;
-            padding: 10px 14px;
-        }
-        .petacore-chip-label {
+        .petacore-label {
             font-size: 11pt;
+        }
+        .petacore-note {
+            font-size: 11pt;
+            color: alpha(currentColor, 0.75);
+        }
+        .petacore-track {
+            background-color: alpha(currentColor, 0.10);
+        }
+        .petacore-item {
+            padding: 11px 0;
+            border-bottom: 1px solid alpha(currentColor, 0.10);
+        }
+        .petacore-item:last-child {
+            border-bottom: none;
+        }
+        .petacore-overview flowboxchild {
+            padding: 0;
+        }
+        .petacore-card-preview {
+            border: 1px solid alpha(currentColor, 0.16);
+        }
+        button.petacore-primary,
+        button.petacore-link {
+            border-radius: 0;
+            padding: 10px 20px;
+            font-weight: 400;
+            box-shadow: none;
+        }
+        button.petacore-primary {
+            background: #781fb4;
             color: #ffffff;
         }
-        .petacore-section {
-            font-size: 10pt;
-            color: #9a9a9a;
+        button.petacore-primary:hover  { background: #8a2fc8; }
+        button.petacore-primary:active { background: #65199a; }
+        button.petacore-link {
+            background: none;
+            color: @window_fg_color;
+        }
+        button.petacore-link:hover {
+            text-decoration: underline;
+        }
+        button.petacore-primary:focus-visible,
+        button.petacore-link:focus-visible {
+            outline: 2px solid @window_fg_color;
+            outline-offset: 2px;
         }
 
         /* Operation progress, at the foot of the sidebar. Deliberately
@@ -147,6 +175,18 @@ class PetacoreApp(Adw.Application):
         .petacore-operation-label {
             font-size: 9pt;
             color: alpha(currentColor, 0.75);
+        }
+
+        /* A word left in that place for five seconds, such as "nothing to
+           send": two slow breaths, so the change is noticed without being
+           loud. GTK leaves it still when animations are turned off. */
+        @keyframes petacore-breathe {
+            0%   { opacity: 1; }
+            50%  { opacity: 0.35; }
+            100% { opacity: 1; }
+        }
+        .petacore-breathing {
+            animation: petacore-breathe 2.5s ease-in-out 2;
         }
 
         /* Veils used for the soft light/dark cross-dissolve. */
@@ -198,9 +238,9 @@ class PetacoreApp(Adw.Application):
 
 def main():
     app = PetacoreApp()
-    # GTK rejects command-line options it doesn't recognise and exits, so the
-    # launcher's own flags (--gnome / --kde …) must be removed first —
-    # otherwise a restart from Settings would die immediately.
+    # GTK rejects command-line options it doesn't recognise and exits. The
+    # flags that once chose between two interfaces (--gnome / --kde …) can
+    # still come from an old shortcut, so they are dropped, not refused.
     own_flags = {"--gnome", "--gtk", "--kde", "--qt"}
     argv = [a for a in sys.argv if a not in own_flags]
     return app.run(argv)

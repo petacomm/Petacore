@@ -32,7 +32,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from . import secrets
+from . import pq, secrets
 
 KEY_NAME = "virustotal_api_key"
 API_ROOT = "https://www.virustotal.com/api/v3"
@@ -129,7 +129,7 @@ def _request(url: str, key: str, method: str = "GET", body: bytes = None,
         request.add_header("Content-Type", content_type)
 
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as reply:
+        with pq.urlopen(request, timeout=timeout) as reply:
             return json.loads(reply.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
         if e.code == 404:
@@ -491,7 +491,7 @@ def _diagnose(key: str):
             request.add_header(name, value)
         request.add_header("User-Agent", "Petacore")
         try:
-            with urllib.request.urlopen(request, timeout=TIMEOUT) as reply:
+            with pq.urlopen(request, timeout=TIMEOUT) as reply:
                 code, body = reply.status, reply.read(400)
         except urllib.error.HTTPError as e:
             code, body = e.code, e.read(400)

@@ -46,6 +46,8 @@ import time
 import urllib.error
 import urllib.request
 
+from . import pq
+
 DEFAULT_SUITE = "stable"
 DEFAULT_COMPONENT = "main"
 DEFAULT_ARCH = "amd64"
@@ -72,7 +74,10 @@ def _run(args, cwd=None, timeout=300):
     except subprocess.TimeoutExpired:
         raise RepoError("timed out")
     if proc.returncode != 0:
-        raise RepoError((proc.stderr or proc.stdout or "failed").strip()[-400:])
+        said = (proc.stderr or proc.stdout or "failed").strip()
+        error = RepoError(said[-400:])
+        error.kex_refused = pq.ssh_refused(said)
+        raise error
     return proc.stdout
 
 
@@ -1077,13 +1082,38 @@ def _check_target(target: str, method: str):
     return target
 
 
-def _rsync_args(root: str, target: str, dry_run: bool):
+def _rsync(root: str, target: str, dry_run: bool, timeout: int):
+    """Run rsync over a post-quantum ssh connection, or, when the server
+    knows no such key exchange, over the one it has - and note which."""
+    host = target.split(":", 1)[0].rsplit("@", 1)[-1]
+    try:
+        out = _run(_rsync_args(root, target, dry_run), timeout=timeout)
+        strong = bool(_hybrids())
+    except RepoError as error:
+        if not getattr(error, "kex_refused", False):
+            raise
+        out = _run(_rsync_args(root, target, dry_run, hybrid=False),
+                   timeout=timeout)
+        strong = False
+    pq.record(host, strong)
+    return out
+
+
+def _hybrids():
+    from . import remote
+    return [k for k in remote._choose("kex") if k in remote.POST_QUANTUM]
+
+
+def _rsync_args(root: str, target: str, dry_run: bool, hybrid: bool = True):
+    shell = "ssh -o BatchMode=yes"
+    if hybrid and _hybrids():
+        shell += " -o KexAlgorithms=" + ",".join(_hybrids())
     args = ["rsync", "-rlt", "--delete-after", "--chmod=D755,F644",
             "--itemize-changes",
             # Passwords are never stored or typed into Petacore. BatchMode
             # means an unattended run fails cleanly instead of blocking on a
             # prompt nobody can see, so publishing is key-based or not at all.
-            "-e", "ssh -o BatchMode=yes",
+            "-e", shell,
             "--exclude", TRASH_DIRNAME + "/"]
     if dry_run:
         args.append("--dry-run")
@@ -1109,7 +1139,7 @@ def publish_preview(profile: dict):
     if method == "rsync":
         if not shutil.which("rsync"):
             raise RepoError("rsync is not installed")
-        out = _run(_rsync_args(root, target, dry_run=True), timeout=300)
+        out = _rsync(root, target, dry_run=True, timeout=300)
         return [line for line in out.splitlines()
                 if line and not line.startswith(("sending", "sent", "total"))]
 
@@ -1151,7 +1181,7 @@ def publish(profile: dict, progress=None):
     if method == "rsync":
         if not shutil.which("rsync"):
             raise RepoError("rsync is not installed")
-        output = _run(_rsync_args(root, target, dry_run=False), timeout=1800)
+        output = _rsync(root, target, dry_run=False, timeout=1800)
         moved = [line for line in output.splitlines()
                  if line and not line.startswith(("sending", "sent", "total"))]
         return {"target": target, "files": len(moved)}

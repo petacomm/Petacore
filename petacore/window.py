@@ -2,6 +2,7 @@
 
 import os
 import shutil
+import sys
 import time
 
 import gi
@@ -9,16 +10,19 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gio, GLib, Gtk, Pango  # noqa: E402
+from . import gtkplain  # noqa: E402,F401 - plain text everywhere
 
-from . import github, gitops, sandbox, stats  # noqa: E402
+from . import github, gitops, heartbeat, pq, sandbox, sitearchive, stats  # noqa: E402,E501
+from .gdrive import describe_error as drive_error_text  # noqa: E402
 from .config import config  # noqa: E402
 from .dialogs import (EditProjectDialog, GitHubLoginDialog,  # noqa: E402
                       LanguageDialog, NewProjectDialog, PreferencesDialog)
 from .i18n import translator as _  # noqa: E402
 from .pages import (EditorPage, KeysPage, LiveServerPage,  # noqa: E402
                     OverviewPage, PackagePage, ProjectPage, RepoPage,
-                    SandboxPage, SnapshotsPage, TerminalPage, UpdatesPage,
-                    VersionsPage, VirusScanPage)
+                    SandboxPage, SiteArchivePage,
+                    SnapshotsPage,
+                    TerminalPage, UpdatesPage, VersionsPage, VirusScanPage)
 from .snapshots import SnapshotManager  # noqa: E402
 from .util import run_async  # noqa: E402
 
@@ -50,6 +54,7 @@ WEB_PAGES = [
     ("snapshots", "document-save-symbolic"),
     ("terminal",  "utilities-terminal-symbolic"),
     ("live_server", "network-server-symbolic"),
+    ("site_archive", "document-open-recent-symbolic"),
     ("repo_page", "system-software-install-symbolic"),
     ("vt_page",   "security-medium-symbolic"),
     ("updates",   "view-list-ordered-symbolic"),
@@ -65,6 +70,7 @@ PAGE_CLASSES = {
     "live_server": LiveServerPage,
     "package": PackagePage,
     "versions_page": VersionsPage,
+    "site_archive": SiteArchivePage,
     "repo_page": RepoPage,
     "keys_page": KeysPage,
     "vt_page": VirusScanPage,
@@ -84,6 +90,11 @@ def page_spec_for(project):
     if project and stats.quick_web_check(project["path"]):
         return WEB_PAGES
     return PAGES
+
+
+# What the corner indicator says while each kind of archive work runs.
+_ARCHIVE_OPS = {"create": "op_archive", "restore": "op_arch_restore",
+                "download": "op_arch_download"}
 
 
 class _ProgressRing(Gtk.DrawingArea):
@@ -174,10 +185,19 @@ class PetacoreWindow(Adw.ApplicationWindow):
         self.restart_autosave()
         self._autopull_id = None
         self._autopull_busy = False
+        from .ncsync import Watch
+        self._nc_watch = Watch()
+        self._nc_watch_id = None
+        self._nc_looking = False
+        self._nc_backup_failed = {}     # path -> when a routine backup failed
         self.restart_autopull(first_delay=8)
+        self._pq_told = set()
+        pq.listen(lambda service: GLib.idle_add(self._say_not_pq, service))
 
         if config.get("first_run"):
             GLib.idle_add(self._show_first_run)
+        else:
+            heartbeat.send_once_in_background()
 
     # ------------------------------------------------------------------ UI --
     def _build(self):
@@ -279,13 +299,12 @@ class PetacoreWindow(Adw.ApplicationWindow):
         self.sync_btn.connect("clicked", lambda *a: self.start_sync())
         sync_box.append(self.sync_btn)
 
-        self.drive_sync_btn = Gtk.Button(tooltip_text=_("sync_drive"))
-        gd_icon = brand_image("gdrive", 16,
-                              fallback_icon="folder-remote-symbolic")
-        self.drive_sync_btn.set_child(gd_icon)
+        # Drive's or Nextcloud's, whichever place the user chose
+        self.drive_sync_btn = Gtk.Button()
         self.drive_sync_btn.connect("clicked",
                                     lambda *a: self.start_drive_sync())
         sync_box.append(self.drive_sync_btn)
+        self.update_sync_button()
 
         self.content_header.pack_start(sync_box)
 
@@ -639,6 +658,7 @@ class PetacoreWindow(Adw.ApplicationWindow):
         """
         if getattr(self, "_op_box", None) is None:
             self._build_operation_widget()
+        self._drop_notice()
         self._op_label.set_text(label)
         self._op_ring.set_fraction(None)          # indeterminate until told
         self._op_box.set_visible(True)
@@ -654,13 +674,144 @@ class PetacoreWindow(Adw.ApplicationWindow):
             return
         self._op_ring.set_fraction(fraction)
 
-    def end_operation(self):
-        """Hide the indicator once the last running operation finishes."""
+    def start_archive(self, project, note="", kind="create", ident="",
+                      dest=""):
+        """Begin a site archive and watch it from here, not from the page.
+
+        The window outlives both the page and the project selection, so the
+        corner indicator keeps counting and the toast still arrives even if
+        the user moves to another page or opens a different project while
+        the copying goes on.
+        """
+        from . import sitearchive
+        running = sitearchive.job_for(project["path"])
+        if running is not None:
+            return running              # already watched from here
+        job = sitearchive.start(project["path"], project["name"], note,
+                                kind=kind, ident=ident, dest=dest)
+        self.begin_operation(_(_ARCHIVE_OPS.get(kind, "op_archive")))
+        GLib.timeout_add(500, self._watch_archive, job)
+        return job
+
+    def _watch_archive(self, job):
+        if not job.done:
+            self.update_operation(job.percent)
+            return True
+        self.end_operation()
+        if job.error:
+            from .pages import _archive_error
+            self.toast(_("arch_failed", error=_archive_error(job.error)))
+        elif job.kind == "restore":
+            self.toast(_("arch_restored", name=job.note or job.ident))
+            self.refresh_pages()
+        elif job.kind == "download":
+            self.toast(_("arch_downloaded", path=job.result))
+        else:
+            self.toast(_("arch_done", name=job.entry["id"]))
+        page = self.pages.get("site_archive")
+        if page is not None and getattr(page, "project_path", "") \
+                == os.path.realpath(job.path):
+            page.refresh()
+        return False
+
+    def start_nextcloud(self, project, kind, ident="", password=None):
+        """Begin a Nextcloud backup or restore and watch it from here.
+
+        Like a site archive, it belongs to the window rather than the page,
+        so it finishes and reports wherever the user has gone meanwhile.
+        """
+        from . import nextcloud
+        running = nextcloud.job_for(project["path"])
+        if running is not None:
+            return running
+        job = nextcloud.start(kind, project["path"], project["name"],
+                              ident=ident, password=password)
+        self.begin_operation(_("op_nc_restore" if kind == "restore"
+                               else "op_nc_backup"))
+        GLib.timeout_add(500, self._watch_nextcloud, job)
+        return job
+
+    def _watch_nextcloud(self, job):
+        if not job.done:
+            self.update_operation(job.percent)
+            return True
+        from .dialogs import nc_when as _nc_when
+        from .dialogs import nextcloud_error as _nextcloud_error
+        if str(job.error) == "empty":
+            # nothing went wrong, there was just nothing to send: said where
+            # the backup was shown, as for a sync that finds nothing new
+            self.end_operation(_("op_nc_same"), "“{}” — {}".format(
+                job.project, _nextcloud_error(job.error)))
+        else:
+            self.end_operation()
+        from .util import human_size
+        result = job.result or {}
+        if job.error:
+            # A routine backup that found no network tries again next
+            # round; saying so every ten minutes would only be noise.
+            offline = str(job.error) in ("unreachable", "timeout",
+                                         "interrupted")
+            quiet = getattr(job, "quiet", False)
+            if quiet and not offline:
+                # it will not go better in a minute: the others get a turn
+                self._nc_backup_failed[job.path] = time.time()
+            if not (quiet and offline) and str(job.error) != "empty":
+                self.toast(_("nc_failed", error=_nextcloud_error(job.error)))
+        elif job.kind == "restore":
+            from . import nextcloud
+            name = _nc_when(job.ident, nextcloud._ident_time(job.ident))
+            self.toast(_("nc_restored_kept" if result.get("kept")
+                         else "nc_restored", name=name))
+            self.refresh_pages()
+        else:
+            text = _("nc_done", size=human_size(result.get("size", 0)))
+            if result.get("left_out"):
+                text += " " + _("nc_left_out", n=result["left_out"])
+            if not getattr(job, "quiet", False):
+                self.toast(text)
+        return False
+
+    def end_operation(self, notice="", detail=""):
+        """Hide the indicator once the last running operation finishes.
+
+        With a `notice` it stays a few seconds longer and says that instead,
+        where the user is already looking: for an outcome that needs no more
+        than a word, such as there having been nothing to send. `detail` is
+        the whole sentence, for the tooltip — and for a toast when another
+        operation still needs the place.
+        """
         self._op_count = max(0, getattr(self, "_op_count", 1) - 1)
         if self._op_count or getattr(self, "_op_box", None) is None:
+            if notice:
+                self.toast(detail or notice)
             return
+        self._drop_notice()
         self._op_ring.stop()
-        self._op_box.set_visible(False)
+        if not notice:
+            self._op_box.set_visible(False)
+            return
+        self._op_label.set_text(notice)
+        self._op_box.set_tooltip_text(detail or None)
+        self._op_ring.set_fraction(1.0)           # a full circle: finished
+        self._op_box.add_css_class("petacore-breathing")
+        self._op_box.set_visible(True)
+        self._op_notice = GLib.timeout_add_seconds(5, self._notice_over)
+
+    def _notice_over(self):
+        self._op_notice = 0
+        self._op_box.remove_css_class("petacore-breathing")
+        self._op_box.set_tooltip_text(None)
+        if not self._op_count:
+            self._op_box.set_visible(False)
+        return False
+
+    def _drop_notice(self):
+        """A new operation takes the place at once."""
+        if getattr(self, "_op_notice", 0):
+            GLib.source_remove(self._op_notice)
+            self._op_notice = 0
+            self._op_box.remove_css_class("petacore-breathing")
+            self._op_box.set_tooltip_text(None)
 
     def _build_operation_widget(self):
         box = Gtk.Box(spacing=10, css_classes=["petacore-operation"],
@@ -669,12 +820,21 @@ class PetacoreWindow(Adw.ApplicationWindow):
                       visible=False)
         self._op_ring = _ProgressRing()
         box.append(self._op_ring)
-        self._op_label = Gtk.Label(xalign=0, hexpand=True,
+        self._op_label = Gtk.Label(xalign=0, hexpand=True, wrap=True, lines=2,
                                    ellipsize=Pango.EllipsizeMode.END,
                                    css_classes=["petacore-operation-label"])
         box.append(self._op_label)
         self._op_box = box
         return box
+
+    def _say_not_pq(self, service):
+        """A transfer went over today's encryption because one of the two
+        ends has no post-quantum key exchange. Said once per service until
+        Petacore is next opened, not at every round of a sync."""
+        if service not in self._pq_told:
+            self._pq_told.add(service)
+            self.toast(_("pq_weak", s=service))
+        return False
 
     def toast(self, text: str, action=None, callback=None):
         toast = Adw.Toast(title=text, timeout=6 if action else 4)
@@ -722,7 +882,11 @@ class PetacoreWindow(Adw.ApplicationWindow):
     # ----------------------------------------------------------------- flows --
     def _show_first_run(self):
         from .dialogs import SetupWizard
-        SetupWizard(self, on_done=self._build).present()
+
+        def done():
+            self._build()
+            heartbeat.send_once_in_background()
+        SetupWizard(self, on_done=done).present()
 
     def show_new_project(self):
         NewProjectDialog(self, on_created=self._project_created).present()
@@ -775,8 +939,28 @@ class PetacoreWindow(Adw.ApplicationWindow):
     def show_preferences(self):
         PreferencesDialog(self).present()
 
+    def update_sync_button(self):
+        """The header's second button shows the chosen place's own logo."""
+        from . import ncsync
+        from .dialogs import brand_image
+        on_nc = ncsync.provider() == "nextcloud"
+        # Nextcloud's mark is wide and low; at Drive's 16 pixels it would
+        # shrink to a few dots, so it gets the width of a slightly larger box.
+        self.drive_sync_btn.set_child(brand_image(
+            "nextcloud" if on_nc else "gdrive", 22 if on_nc else 16,
+            fallback_icon="folder-remote-symbolic"))
+        self.drive_sync_btn.set_tooltip_text(_("sync_nc") if on_nc
+                                             else _("sync_drive"))
+
     def start_drive_sync(self):
-        """Upload the project files to Drive, without touching GitHub."""
+        """Upload the project files to the chosen place, without touching
+        GitHub."""
+        from . import ncsync
+        if ncsync.provider() == "nextcloud":
+            project = config.active_project()
+            if project:
+                self.start_nc_sync(project)
+            return
         if "project" in self.pages:
             self.select_page("project")
             self.pages["project"]._on_drive_sync(None)
@@ -796,7 +980,7 @@ class PetacoreWindow(Adw.ApplicationWindow):
             self.refresh_pages()
         PublishDialog(self, project, on_done=published).present()
 
-    # -- Google Drive: auto-import projects from Petacomm Petacore™ ---------------
+    # -- Google Drive: auto-import projects from Petacomm Petacore ---------------
     def import_drive_projects(self, auto=False, parent_window=None):
         """Scan the Drive folder; offer to download every project that is
         not yet registered locally (second-computer flow).
@@ -811,7 +995,7 @@ class PetacoreWindow(Adw.ApplicationWindow):
         def scanned(names, error):
             if error or names is None:
                 if not auto:
-                    self.toast(f"{_('drive_failed')}: {error or ''}")
+                    self.toast(drive_error_text(error))
                 return
             existing = {p["name"].lower() for p in config.get("projects")}
             new = [n for n in names if n.lower() not in existing]
@@ -865,7 +1049,7 @@ class PetacoreWindow(Adw.ApplicationWindow):
         def finished(done_paths, error):
             self.end_operation()
             if error:
-                self.toast(f"{_('drive_failed')}: {error}")
+                self.toast(drive_error_text(error))
             for name, local, state in (done_paths or []):
                 config.add_project(name, local, "")
                 gdrive.note_synced(local, state)
@@ -884,6 +1068,21 @@ class PetacoreWindow(Adw.ApplicationWindow):
         if self._autopull_id:
             GLib.source_remove(self._autopull_id)
             self._autopull_id = None
+        if self._nc_watch_id:
+            GLib.source_remove(self._nc_watch_id)
+            self._nc_watch_id = None
+        from . import ncsync
+        if ncsync.provider() == "nextcloud":
+            # Always running on Nextcloud: even with syncing off, the
+            # scheduled backups need their turn.
+            minutes = max(1, int(config.get("nc_check_minutes") or 1))
+            if first_delay:
+                GLib.timeout_add_seconds(first_delay, self._nc_tick, True)
+            self._autopull_id = GLib.timeout_add_seconds(
+                minutes * 60, self._nc_tick)
+            self._nc_watch_id = GLib.timeout_add_seconds(
+                ncsync.WATCH_SECONDS, self._nc_watch_tick)
+            return
         if not config.get("drive_autopull"):
             return
         minutes = max(1, int(config.get("drive_autopull_minutes") or 10))
@@ -891,6 +1090,304 @@ class PetacoreWindow(Adw.ApplicationWindow):
             GLib.timeout_add_seconds(first_delay, self._autopull_tick, True)
         self._autopull_id = GLib.timeout_add_seconds(
             minutes * 60, self._autopull_tick)
+
+    # -- Nextcloud: the live copy and the scheduled backups -------------------
+    def _nc_tick(self, once=False):
+        if not self._autopull_busy:
+            self.nc_autosync()
+        return not once
+
+    def _nc_watch_tick(self):
+        """Every few seconds: has a project changed here and settled? Then
+        it goes to Nextcloud now, not at the next minute's round."""
+        from . import crypto, ncsync
+        if self._nc_looking or not config.get("nc_autosync") \
+                or not ncsync.active():
+            return True
+        self._nc_looking = True
+        projects = [p for p in config.get("projects")
+                    if not crypto.is_encrypted(p)]
+
+        def looked(settled, _error):
+            self._nc_looking = False
+            # while a round runs they stay pending and go at the next look
+            if settled and not self._autopull_busy:
+                self.nc_autosync(only=settled)
+        run_async(lambda: self._nc_watch.look(projects), looked)
+        return True
+
+    def nc_autosync(self, only=None):
+        """One round on Nextcloud. With syncing on: send what changed here,
+        bring in what other computers sent (asking when both changed), and
+        bring in projects that exist only there. Then, whatever the switch
+        says, start the next backup that is due — one at a time, so the
+        computer and the line are never swamped.
+
+        `only` is the watcher's short round: just the projects that changed
+        here a moment ago, sent at once, with nothing else looked at."""
+        from . import crypto, ncsync, nextcloud
+        if not ncsync.active():
+            return
+        self._autopull_busy = True
+        projects = only or [p for p in config.get("projects")
+                            if os.path.isdir(p.get("path") or "")]
+        known = {p["name"].lower() for p in config.get("projects")}
+        syncing = bool(config.get("nc_autosync"))
+        if only:
+            # the user's own change is on its way: shown while it goes. The
+            # minute-by-minute look at other computers stays out of sight.
+            self.begin_operation(_("op_nc_sync"))
+
+        auto_note = _("arch_auto_note")
+
+        def work():
+            pulled, conflicts, new, sent = [], [], [], []
+            if not syncing:
+                return pulled, conflicts, new, sent
+            for project in projects:
+                if crypto.is_encrypted(project) or \
+                        nextcloud.job_for(project["path"]):
+                    continue
+                try:
+                    where, state = ncsync.status(project)
+                    if where == "push":
+                        # a website keeps yesterday's copy before today's
+                        # first change replaces it, if the user asked
+                        sitearchive.before_nc_push(project, auto_note)
+                        result = ncsync.push(project["path"], project["name"])
+                        if result["sent"] or result["removed"]:
+                            sent.append((project, result))
+                    elif where == "pull":
+                        ncsync.pull(project["path"], project["name"])
+                        pulled.append((project, state))
+                    elif where == "conflict" and state.get("rev") != \
+                            project.get("nc_skip_rev"):
+                        conflicts.append((project, state))
+                except nextcloud.NextcloudError:
+                    continue
+                except Exception as error:   # noqa: BLE001
+                    # One project's trouble (a file that vanished while it
+                    # was being sent, say) must not stop the others: the
+                    # next round tries it again.
+                    print(f"petacore: nextcloud sync: {project['name']}: "
+                          f"{type(error).__name__}", file=sys.stderr)
+                    continue
+            if not only:
+                try:
+                    new = [n for n in ncsync.list_remote_projects()
+                           if n.lower() not in known]
+                except Exception:            # noqa: BLE001
+                    pass
+            return pulled, conflicts, new, sent
+
+        def done(result, _error):
+            self._autopull_busy = False
+            if only:
+                self.end_operation()
+            self._nc_watch.handled([p["path"] for p in projects])
+            pulled, conflicts, new, sent = result or ([], [], [], [])
+            # what went up is said once it has, so an automatic round is
+            # never silent about the user's own files
+            for project, pushed in sent:
+                key, n = ncsync.sent_message(pushed)
+                self.toast(_(key, p=project["name"], n=n))
+            active = config.get("active_project")
+            for project, state in pulled:
+                self.toast(_("autopull_done", p=project["name"],
+                             host=state.get("host") or "?"),
+                           _("backups_open"),
+                           lambda p=project: self.show_backups(p))
+                if project["path"] == active:
+                    self.refresh_pages()
+            for project, state in conflicts:
+                self._ask_nc_conflict(project, state)
+            if new:
+                self._import_nc_projects(new)
+            if not only:
+                self._nc_backup_due()
+
+        run_async(work, done)
+
+    def _nc_backup_due(self):
+        from . import ncsync, nextcloud
+        if nextcloud.busy() or not nextcloud.has_backup_password():
+            return
+        for project in config.get("projects"):
+            # One project's trouble must not keep the rest from ever being
+            # backed up: after a failure it waits an hour, out of the queue.
+            failed = self._nc_backup_failed.get(project["path"], 0)
+            if time.time() - failed < 3600:
+                continue
+            if ncsync.backup_due(project):
+                job = self.start_nextcloud(project, "backup")
+                job.quiet = True        # a routine backup reports failures only
+                return
+
+    def start_nc_sync(self, project):
+        """The header button on Nextcloud: send this project now. An
+        encrypted one is never sent as readable files, so the button makes
+        an encrypted backup of it instead."""
+        from . import crypto, ncsync, nextcloud
+        from .dialogs import nextcloud_error
+        if not nextcloud.ready():
+            self.toast(_("nc_setup_first"))
+            self.show_preferences()
+            return
+        if crypto.is_encrypted(project):
+            if not nextcloud.has_backup_password():
+                self.toast(_("nc_setup_first"))
+                self.show_preferences()
+                return
+            self.toast(_("nc_enc_backup", p=project["name"]))
+            self.start_nextcloud(project, "backup")
+            return
+        if getattr(self, "_nc_pushing", False):
+            return
+        self._nc_pushing = True
+        self.begin_operation(_("op_nc_sync"))
+        button = self.drive_sync_btn
+        button.set_sensitive(False)
+
+        def progress(fraction):
+            GLib.idle_add(self.update_operation, int(fraction * 100))
+
+        def done(result, error):
+            self._nc_pushing = False
+            button.set_sensitive(True)
+            if error:
+                self.end_operation()
+                self.toast(_("nc_failed", error=nextcloud_error(error)))
+                return
+            key, n = ncsync.sent_message(result)
+            text = _(key, p=project["name"], n=n)
+            if key == "nc_sync_same":
+                # said where "Sending to Nextcloud…" stood a moment ago
+                self.end_operation(_("op_nc_same"), text)
+                return
+            self.end_operation()
+            self.toast(text)
+        auto_note = _("arch_auto_note")
+
+        def work():
+            sitearchive.before_nc_push(project, auto_note)
+            return ncsync.push(project["path"], project["name"],
+                               progress=progress)
+        run_async(work, done)
+
+    def import_nc_projects(self, auto=False, parent_window=None):
+        """Offer every project on Nextcloud that this computer does not
+        have yet — the second-computer flow, as with Drive."""
+        from . import ncsync
+        from .dialogs import nextcloud_error
+        top = parent_window or self
+
+        def scanned(names, error):
+            if error or names is None:
+                if not auto:
+                    self.toast(nextcloud_error(error) if error
+                               else _("nc_no_new"))
+                return
+            existing = {p["name"].lower() for p in config.get("projects")}
+            new = [n for n in names if n.lower() not in existing]
+            if not new:
+                if not auto:
+                    self.toast(_("nc_no_new"))
+                return
+            dialog = Adw.MessageDialog(
+                transient_for=top, heading=_("nc_found", n=len(new)),
+                body="\u2022 " + "\n\u2022 ".join(new[:12])
+                     + ("\n…" if len(new) > 12 else "")
+                     + "\n\n" + _("drive_import_body"))
+            dialog.add_response("cancel", _("cancel"))
+            dialog.add_response("import", _("import_all"))
+            dialog.set_response_appearance(
+                "import", Adw.ResponseAppearance.SUGGESTED)
+            dialog.connect("response", lambda _d, r: r == "import"
+                           and self._import_nc_projects(new))
+            dialog.present()
+
+        run_async(ncsync.list_remote_projects, scanned)
+
+    def _import_nc_projects(self, names):
+        from . import ncsync
+        from .dialogs import nextcloud_error
+        base = os.path.join(os.path.expanduser("~"), "Projects")
+
+        def work():
+            done_paths = []
+            for name in names:
+                local = os.path.join(base, name)
+                n = 2
+                # never pour a project into a folder that already holds
+                # something else
+                while os.path.isdir(local) and os.listdir(local):
+                    local = os.path.join(base, f"{name} ({n})")
+                    n += 1
+                ncsync.pull(local, name)
+                if not gitops.is_repo(local):
+                    try:
+                        gitops.init(local)
+                    except gitops.GitError:
+                        pass
+                done_paths.append((name, local))
+            return done_paths
+
+        def finished(done_paths, error):
+            self.end_operation()
+            if error:
+                self.toast(nextcloud_error(error))
+            for name, local in (done_paths or []):
+                config.add_project(name, local, "")
+                self.toast(_("imported", p=name))
+            if done_paths:
+                self._build()
+                self.restart_autosave()
+
+        self.begin_operation(_("op_import"))
+        run_async(work, finished)
+
+    def _ask_nc_conflict(self, project, state):
+        """A newer copy on Nextcloud and changes here: never pick a side
+        alone. Whichever side loses keeps its files in a backup."""
+        dialog = Adw.MessageDialog(
+            transient_for=self,
+            heading=_("drive_conflict_title", p=project["name"]),
+            body=_("nc_conflict_body", host=state.get("host") or "?",
+                   when=time.strftime("%d.%m %H:%M",
+                                      time.localtime(state.get("time", 0)))))
+        dialog.add_response("later", _("drive_conflict_later"))
+        dialog.add_response("send", _("drive_conflict_send"))
+        dialog.add_response("take", _("nc_conflict_take"))
+        dialog.set_response_appearance("take",
+                                       Adw.ResponseAppearance.SUGGESTED)
+
+        def responded(_d, response):
+            if response == "later":
+                config.set_project_field(project["path"], "nc_skip_rev",
+                                         state.get("rev"))
+            elif response == "take":
+                self._nc_pull_by_hand(project)
+            elif response == "send":
+                self.start_nc_sync(project)
+        dialog.connect("response", responded)
+        dialog.present()
+
+    def _nc_pull_by_hand(self, project):
+        from . import ncsync
+        from .dialogs import nextcloud_error
+        self.begin_operation(_("op_nc_pull"))
+
+        def done(_result, error):
+            self.end_operation()
+            if error:
+                self.toast(_("nc_failed", error=nextcloud_error(error)))
+                return
+            self.toast(_("nc_pull_done", p=project["name"]),
+                       _("backups_open"), lambda: self.show_backups(project))
+            if project["path"] == config.get("active_project"):
+                self.refresh_pages()
+        run_async(lambda: ncsync.pull(project["path"], project["name"]),
+                  done)
 
     def _autopull_tick(self, once=False):
         if config.get("drive_autopull") and not self._autopull_busy:
@@ -950,7 +1447,6 @@ class PetacoreWindow(Adw.ApplicationWindow):
 
     def _ask_conflict(self, project, state):
         """A newer copy on Drive and changes here: never pick a side alone."""
-        from . import gdrive
         dialog = Adw.MessageDialog(
             transient_for=self,
             heading=_("drive_conflict_title", p=project["name"]),
@@ -968,10 +1464,7 @@ class PetacoreWindow(Adw.ApplicationWindow):
                 config.set_project_field(project["path"], "drive_skip_rev",
                                          state.get("rev"))
             elif response == "take":
-                self.begin_operation(_("op_drive"))
-                run_async(lambda: gdrive.pull_project(project["name"],
-                                                      project["path"]),
-                          lambda r, e: self._pulled_by_hand(project, e))
+                self.pull_by_hand(project)
             elif response == "send":
                 # chosen knowingly: the upload will not ask about it again
                 config.set_project_field(project["path"], "drive_skip_rev",
@@ -982,10 +1475,29 @@ class PetacoreWindow(Adw.ApplicationWindow):
         dialog.connect("response", responded)
         dialog.present()
 
+    def pull_by_hand(self, project, secret=None):
+        """Bring in Drive's copy of a project because the user chose it.
+        An encrypted project is decrypted on the way in, with its password;
+        pulling it plainly would pour the encrypted files over the readable
+        ones on this computer."""
+        from . import crypto, gdrive
+        if crypto.is_encrypted(project) and not secret:
+            self.ask_project_secret(
+                project, lambda s: self.pull_by_hand(project, s))
+            return
+        self.begin_operation(_("op_drive"))
+
+        def work():
+            if crypto.is_encrypted(project):
+                return crypto.pull(project["path"], project["name"], secret)
+            return gdrive.pull_project(project["name"], project["path"])
+
+        run_async(work, lambda r, e: self._pulled_by_hand(project, e))
+
     def _pulled_by_hand(self, project, error):
         self.end_operation()
         if error:
-            self.toast(f"{_('drive_failed')}: {error}")
+            self.toast(drive_error_text(error))
             return
         self.toast(_("pull_done", p=project["name"]), _("backups_open"),
                    lambda: self.show_backups(project))

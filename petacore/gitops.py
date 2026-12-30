@@ -8,6 +8,8 @@ import shutil
 import subprocess
 import tempfile
 
+from . import pq
+
 
 class GitError(Exception):
     pass
@@ -110,6 +112,7 @@ def clone(repo_url: str, dest: str, token: str = ""):
         raise GitError("not a repository address")
     with _auth(token, repo_url) as env:
         _run(["clone", "--", repo_url, dest], env=env)
+    pq.record_git(repo_url)
 
 
 def current_branch(path: str):
@@ -174,6 +177,7 @@ def tracked_count(path: str):
 def fetch(path: str, token: str = ""):
     with _auth(token, remote_url(path) or "") as env:
         _run(["fetch", "origin"], cwd=path, env=env)
+    pq.record_git(remote_url(path))
 
 
 def _identity(path: str):
@@ -280,6 +284,7 @@ def push_branch(path: str, token: str, branch: str = "main",
                 raise GitError("diverged")
         _run(["push", "origin", "HEAD:refs/heads/" + branch],
              cwd=path, env=env)
+    pq.record_git(url)
     try:
         _run(["branch", "--set-upstream-to", "origin/" + branch], cwd=path)
     except GitError:

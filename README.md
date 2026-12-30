@@ -1,7 +1,7 @@
 # Petacore
 
 **The desktop workbench for building and shipping Linux software.**
-Version 1.1 Beta 2 · GNOME and KDE Plasma · English, Türkçe, Deutsch, Français, 中文, Українська
+Version 1.1 Beta 3 · Linux desktop · English, Türkçe, Deutsch, Français, 中文, Українська, العربية (السعودية), العربية (فلسطين)
 
 ![Petacore main window](docs/screenshot.png)
 
@@ -9,7 +9,7 @@ Version 1.1 Beta 2 · GNOME and KDE Plasma · English, Türkçe, Deutsch, Franç
 
 Petacore puts everything a software project needs into one window. You write and organise your code, keep restore points, build installers, sign them, publish them, back everything up and check it for viruses — without memorising a single terminal command.
 
-It runs entirely on your own computer, works on ordinary project folders, and only talks to online services (GitHub, Google Drive, VirusTotal) when you connect them with your own accounts.
+It runs entirely on your own computer, works on ordinary project folders, and only talks to online services (GitHub, Google Drive, VirusTotal) when you connect them with your own accounts. The one exception is a single, anonymous installation notice to Petacomm — see [Security and privacy](#8-security-and-privacy); it can be turned off.
 
 ## What can I do with it?
 
@@ -21,15 +21,16 @@ It runs entirely on your own computer, works on ordinary project folders, and on
 - **Publish** — your own APT repository, on your computer or your server.
 - **Upload to GitHub** — push the code and publish a new version (1.0 Beta 3, 1.0 RC 1, 1.0 …) in one step.
 - **Sync with Google Drive** — your other computers pick up the newest copy on their own, and nothing is ever deleted: every replaced file is kept in Backups.
+- **Or keep everything on Nextcloud** — choose it instead of Google Drive and every project lives on your own server, behind a client certificate: a live, readable copy kept in step, plus encrypted backups made on a schedule.
 - **Scan for viruses** — let VirusTotal check the project before your users install it.
 
 ## Get started
 
 1. Unpack Petacore and run `./install.sh` in that folder (as yourself, not with sudo).
-2. Open Petacore from your applications menu; a short wizard asks for your language and offers to connect GitHub and Google Drive.
+2. Open Petacore from your applications menu; a short wizard asks for your language, offers to connect GitHub, and asks where your projects should go — Google Drive or Nextcloud.
 3. Create your first project with the **+** button — paste a GitHub address to download an existing one, or start fresh.
 
-📖 **Full user manual:** [docs/Petacore-User-Manual.pdf](docs/Petacore-User-Manual.pdf) — the same manual in all six languages.
+📖 **Full user manual:** [docs/Petacore-User-Manual.pdf](docs/Petacore-User-Manual.pdf) — the manual in six languages (the two Arabic variants are in the app; the manual follows). The PDF still describes 1.1 Beta 2; the reference below is current.
 
 ---
 
@@ -62,24 +63,24 @@ Thank you for choosing Petacore, the desktop workbench for building and shipping
 Before you start, please read this manual carefully. It describes every part of Petacore, the settings it offers, and what it does — and never does — with your files and credentials. Knowing these will let you work faster and with complete peace of mind.
 
 - **Developer:** Petacomm I.S.
-- **Product:** Petacomm Petacore™
-- **Version described:** 1.1 Beta 2
+- **Product:** Petacomm Petacore
+- **Version described:** 1.1 Beta 3
 - **Project page:** github.com/petacomm/petacore
 
 ## 2. Technical description
 
 ### 2.1 General
 
-Petacore is a native desktop application for Linux. It runs entirely on your own computer and works on ordinary project folders: nothing has to be converted, and every file stays readable by any other tool. Online services (GitHub, Google Drive, VirusTotal) are used only when you connect them, with your own accounts.
+Petacore is a native desktop application for Linux. It runs entirely on your own computer and works on ordinary project folders: nothing has to be converted, and every file stays readable by any other tool. Online services (GitHub, Google Drive, VirusTotal) are used only when you connect them, with your own accounts. The only exception is a one-time installation notice to Petacomm, described in chapter 8.
 
-Petacore comes in two interfaces that offer the same features: one for the GNOME desktop and one for KDE Plasma. The installer picks the right one automatically, and you can switch at any time.
+Petacore has one interface, built with GTK 4 and libadwaita. It looks most at home on GNOME and runs just as well on KDE Plasma and other desktops. Arabic is offered in two variants, Saudi and Palestinian; for them the whole window mirrors — the sidebar moves to the right and the text runs right to left.
 
 ### 2.2 System requirements
 
 | Item | Requirement |
 |---|---|
 | Operating system | Ubuntu 26.04 LTS, or another Debian- or Ubuntu-based distribution |
-| Desktop | GNOME (GTK 4, libadwaita) or KDE Plasma (Qt 6, PySide6) |
+| Desktop | Any Linux desktop with GTK 4 and libadwaita (GNOME, KDE Plasma and others) |
 | Python | 3.12 or newer |
 | Disk space | About 50 MB for Petacore, plus room for snapshots and backups |
 | Internet | Only for GitHub, Google Drive, VirusTotal and server connections |
@@ -88,7 +89,7 @@ Petacore comes in two interfaces that offer the same features: one for the GNOME
 
 | Feature | Specification |
 |---|---|
-| Interface languages | English, Türkçe, Deutsch, Français, 中文, Українська |
+| Interface languages | English, Türkçe, Deutsch, Français, 中文, Українська, العربية (السعودية), العربية (فلسطين) |
 | Package formats | .deb (Debian, Ubuntu, Mint) and .rpm (Fedora, openSUSE, RHEL) |
 | Package signing | GnuPG — Ed25519 (recommended) or RSA 2048 / 3072 / 4096 |
 | Version control | git; publishing to GitHub with versioned releases |
@@ -111,6 +112,7 @@ Petacore relies on proven, standard tools. The installer sets them up; a missing
 | bubblewrap | The isolated Sandbox |
 | openssh-client, rsync | Server connection and publishing |
 | libsecret-tools | Keeping sign-ins and API keys in the desktop keyring |
+| python3-cryptography | Client certificates and encrypted Nextcloud backups |
 | librsvg2-bin | Saving share cards as PNG images |
 | WebKitGTK (optional) | Showing Live Server previews inside the window |
 
@@ -120,15 +122,14 @@ Petacore relies on proven, standard tools. The installer sets them up; a missing
 
 1. Unpack the Petacore archive into any folder.
 2. Open a terminal in that folder and run `./install.sh` — as yourself, never with sudo. Petacore installs into your own home folder.
-3. The installer recognises your desktop (GNOME or KDE Plasma). If it cannot tell, it asks which interface you want.
-4. When system packages are needed, it asks for your password once and installs them with apt.
-5. Petacore then appears in your applications menu, and the command `petacore` starts it from a terminal.
+3. When system packages are needed, it asks for your password once and installs them with apt.
+4. Petacore then appears in your applications menu, and the command `petacore` starts it from a terminal.
 
-> **Note** — Petacore can also be installed from a .deb package. The result is the same; the installer script only adds the automatic choice of interface.
+> **Note** — Petacore can also be installed from a .deb package. The result is the same.
 
 ### 3.2 First start
 
-On first start a short wizard asks for the language (your desktop's language is suggested), then offers to connect GitHub and Google Drive, and finally to create your first project. Every step can be skipped and done later from Settings.
+On first start a short wizard asks for the language (your desktop's language is suggested), then offers to connect GitHub, asks where your projects should go — Google Drive or Nextcloud — and connects the one you chose, and finally offers to create your first project. Every step can be skipped and done later from Settings. The first page also shows the one-time installation notice, which can be unticked there.
 
 ### 3.3 The main window
 
@@ -136,7 +137,7 @@ On the left, the sidebar lists the pages of the active project; the project sele
 
 ![The main window with the Overview page.](docs/screenshot.png)
 
-The pages depend on the kind of project. A project that targets an operating system gets Package, Keys and Sandbox; a web project gets Live Server instead, because it is neither packaged nor signed. Petacore decides this only on a clear match, so an unfamiliar project always keeps the full set.
+The pages depend on the kind of project. A project that targets an operating system gets Package, Keys and Sandbox; a web project gets Live Server instead, because it is neither packaged nor signed, and Archives in place of Versions, because a site has no releases to keep. Petacore decides this only on a clear match, so an unfamiliar project always keeps the full set.
 
 | Page | Purpose |
 |---|---|
@@ -147,15 +148,11 @@ The pages depend on the kind of project. A project that targets an operating sys
 | Terminal | A shell opened in the project folder |
 | Sandbox / Live Server | Trying the program safely / previewing a website |
 | Package | Building signed .deb and .rpm packages |
-| Versions | Release history and the code of every release |
+| Versions / Archives | Release history and the code of every release / dated copies of a website |
 | Repository | Signed APT repository, locally or on a server |
 | Keys | GPG signing keys |
 | Virus Scan | Checking the project with VirusTotal |
 | Next Updates | Plans for the project |
-
-### 3.4 Choosing the interface
-
-Settings → Interface shows which design is in use and switches to the other one. Petacore closes and reopens in the new design; projects and settings stay as they are. If the components of the other design are missing, Petacore offers to install them.
 
 ## 4. Projects
 
@@ -179,7 +176,7 @@ Remove from Petacore only takes the project off the list. No file on disk is del
 
 Overview shows the project at a glance: lines of code, characters, files, languages and size, the system it is written for (Linux, Windows, macOS, Web or cross-platform) and the language mix as a coloured bar.
 
-Share Card turns these figures into a poster in three shapes — Story 9:16, Square 1:1 and Wide 16:9. The card shows only the name, the figures and the language mix, never file names or code; the name on the card can be changed if the project's own name is not for sharing.
+Share Card turns these figures into a poster in three shapes — Story 9:16, Square 1:1 and Wide 16:9. A preview shows the card before it is saved, and follows the name as you type it. The card shows only the name, the figures and the language mix, never file names or code; the name on the card can be changed if the project's own name is not for sharing.
 
 ### 4.4 Project page
 
@@ -232,7 +229,7 @@ By default the server answers only this computer. Share on the local network mak
 
 ### 4.10 Next Updates
 
-Next Updates keeps the plans for the project: a title, details, a priority (High, Normal, Someday) and attached documents. Plans can be edited, marked as done and copied. They are saved inside the project, so they travel with it, and can be synchronised to Google Drive.
+Next Updates keeps the plans for the project: a title, details, a priority (High, Normal, Someday) and attached documents. Plans can be edited, marked as done and copied. They are saved inside the project, so they travel with it, and can be synchronised to Google Drive or Nextcloud.
 
 ## 5. Packages and releases
 
@@ -348,7 +345,7 @@ When a project is created from a GitHub address, Petacore asks once whether Viru
 
 ### 6.4 Google Drive
 
-Connect your own Google Drive in Settings: the browser opens, you sign in to Google and press Allow. Petacore creates a folder named “Petacomm Petacore™” and keeps each project in its own subfolder, media files included. Petacore's own records live in a hidden .petacore folder beside them.
+Connect your own Google Drive in Settings: the browser opens, you sign in to Google and press Allow. Petacore creates a folder named “Petacomm Petacore” and keeps each project in its own subfolder, media files included. Petacore's own records live in a hidden .petacore folder beside them. Older versions added a trademark sign to this folder's name; Petacore renames it to the plain name by itself the first time it connects, and nothing inside it is lost.
 
 - The Drive button sends the active project. Drive is made to match this computer — and nothing is lost (see 6.5).
 - If another computer has sent a newer copy since this one last synchronised, Petacore offers to bring it in first.
@@ -367,7 +364,21 @@ Petacore never deletes a file when synchronising with Drive. Every file a sync r
 
 Backups open from the clock button on the Project page, from the Backups button in sync notifications, and from Settings → Google Drive → Show backups.
 
-### 6.6 Changes from your other computers
+### 6.6 Site archives
+
+A website has no releases: every publication overwrites the one before it. For a web project Petacore therefore offers Archives in place of the Version Library — a dated copy of the whole site, each in a folder of its own on Drive or Nextcloud (whichever projects go to), under .petacore/archives and the project's name. On Nextcloud the page works the same way; chapter 6.9 says what differs.
+
+- Archive the site now takes the copy. A label is optional and becomes part of the folder name, beside the date and time.
+- Archiving goes on while you change page or project: the foot of the sidebar shows how far it has got, and a message appears when it is done.
+- Each archive is a plain folder of files, so it can be opened in Drive on its own, without Petacore.
+- Put back copies an archive over the project. Whatever it replaces is kept in Backups first, and files added since are left alone.
+- Download brings an archive into a folder of its own under Downloads; Delete removes that one archive from Drive.
+- Archive the site before every upload keeps the copy Drive is about to replace. Google makes that copy on its own side, so it adds no uploading time; it is off by default because the archives still take up space in Drive.
+- Keep decides how many archives are held on to. All of them, the default, never deletes anything.
+
+> **Note** — An archive is always a copy: neither the project nor an earlier archive is ever touched. A project that goes to Drive encrypted is not archived, because the archive would be a readable copy of it. When Drive already holds the same copy as this computer, the archive is made inside Drive and takes seconds; otherwise the site is sent up, many files at a time.
+
+### 6.7 Changes from your other computers
 
 Computers signed in to the same Google Drive bring in each other's newest copy on their own: a few seconds after start-up and then every 10 minutes (5, 10, 30 or 60 in Settings). Projects that exist only on Drive are downloaded too, into a new folder if the name is already taken.
 
@@ -379,7 +390,7 @@ Computers signed in to the same Google Drive bring in each other's newest copy o
 
 > **Note** — Whichever side you choose, the other side's files are kept in Backups. The feature is on by default and can be turned off in Settings → Google Drive.
 
-### 6.7 Virus Scan
+### 6.8 Virus Scan
 
 Virus Scan checks the project with the engines of VirusTotal before your users install it. The API key is yours: create a free account at virustotal.com, copy the key from your profile and enter it once. It is kept in the desktop keyring.
 
@@ -389,11 +400,61 @@ Virus Scan checks the project with the engines of VirusTotal before your users i
 - One or two engines flagging a freshly built, unsigned program is usually a false positive.
 - A free key allows 4 checks a minute and 500 a day.
 
+### 6.9 Nextcloud
+
+Projects go to one place: Google Drive or Nextcloud. The first-start wizard asks which, and Settings → Where projects go changes it later. With Nextcloud chosen, there is no Drive anywhere: the button beside Upload to GitHub shows Nextcloud's logo and sends the project there, Settings shows the Nextcloud group in place of Drive's, and every computer keeps in step through the server — by default Petacomm's own, dataops.kotechsoft.com. The server is behind two locks, and both are needed: a client certificate, checked before anything else is said, and your Nextcloud account.
+
+Everything lives under one folder in your Nextcloud files (Petacomm Petacore unless you change it):
+
+```
+Petacomm Petacore/
+├── <Project A>/                    a live, readable copy of the project
+├── <Project B>/
+└── .petacore/
+    ├── state/<project>.json        who sent it last, when, and the file list
+    ├── backups/<project>/<date · computer>/   every file a sync replaced
+    ├── encrypted/<project>/<date>.petabak     the scheduled, encrypted backups
+    ├── documents/<project>/        the Next Updates plans and the public keys
+    └── archives/<project>/<date · label>/     dated copies of a website
+```
+
+**The certificate.** A server like this one drops the connection of any device without a certificate from its administrator. There are three ways to get one in:
+
+- Create a request makes a key on this computer — it never leaves it — and saves a certificate request (.csr) for you to send to the administrator. When the signed .crt comes back, Import certificate pairs it with that key.
+- Import certificate also takes a certificate together with its key file, with the key's password if it has one.
+- Import .p12 takes a PKCS#12 bundle with its password.
+
+Passwords typed here are used once and never kept. The key is stored encrypted and readable only by you; the passphrase that opens it is in the desktop keyring. Importing a new certificate moves the old one aside instead of deleting it.
+
+**The account.** Sign in with your user name and an *app password*, made in Nextcloud under Settings → Security → Devices & sessions — never your real account password, which stops working with two-factor sign-in anyway. Sign in with the browser does the same without typing: approve Petacore on the page that opens and the app password arrives on its own (the browser needs the same client certificate). The sign-in is tried before it is kept, and the app password goes to the keyring.
+
+**Keeping in step.** The live copy is a two-way sync. With Sync projects on its own on (the default), whatever you save is sent a few seconds after the folder stops changing — the corner of the sidebar shows it while it goes, and a message says how many files went up — and what your other computers sent is looked for every minute and brought in; a project that exists only on Nextcloud is brought in as a new project. Only changed files travel, and a file is never overwritten or removed on the server before it is moved into .petacore/backups. Bringing changes in keeps every file it replaces on the Backups page, and files that exist only on this computer are left alone. When both sides changed, Petacore asks: take Nextcloud's copy, send this one, or decide later. Fetch projects from Nextcloud brings in the rest by hand.
+
+**Encrypted backups.** Alongside the live copy, Petacore makes an encrypted backup of each project on a schedule — every day by default; every 6 or 12 hours, weekly, or only by hand — and only when the project changed since the last one. They are made in the background, one at a time.
+
+- Set a backup password first. Every backup is encrypted on this computer with it (AES-256-GCM, the key derived with Argon2id), so the server only ever receives a file it cannot read. Without the password nobody can open a backup — keep a copy of it somewhere safe.
+- Show encrypted backups lists them, with Back up now beside the list. A backup packs the project, encrypts it, uploads it in 20 MB pieces and checks that the server holds exactly what was sent. .git, node_modules, Rust's target folder (beside a Cargo.toml) and credential files (.env, private keys …) are left out — of the live copy too.
+- If the connection drops, the backup waits on this computer: Continue sends only the pieces the server is missing; Discard gives it up.
+- Restore brings a backup back over the project. Every file it replaces is kept first on the Backups page, and files the backup does not have are left alone. A backup from another computer asks for its password, which is used once.
+- Keep on the server and Keep for set how many backups, or how many days of them, are kept. All of them / Forever, the defaults, never delete anything; the newest backup is always kept.
+- An encrypted project is never sent as readable files: it gets no live copy, and the Nextcloud button makes an encrypted backup of it instead.
+- Sync plans to Nextcloud and Sync keys to Nextcloud keep the Next Updates plans and the public signing keys in .petacore/documents; the plans of two computers are merged, never overwritten.
+- Site archives go to .petacore/archives on Nextcloud, as on Drive. When the live copy is already this computer's, Nextcloud copies it on its own side in seconds. Archive the site once a day as it syncs keeps the copy on the server just before the day's first change replaces it — once a day rather than with every save.
+
+| Message | Meaning |
+|---|---|
+| The client certificate is missing, invalid or revoked. | The server dropped the connection in the TLS handshake |
+| The server cannot be reached. | No network, a wrong address, or the server is down |
+| The server's certificate could not be verified … | Nothing was sent: the connection may not lead to your server |
+| Your Nextcloud account has no room left … | The account is full (507 Insufficient Storage) |
+
+> **Note** — The server's certificate is always checked against the system's trusted authorities, over TLS 1.2 or 1.3; there is no setting that turns this off. The app password, the backup password and the key's passphrase are kept only in the desktop keyring — without a keyring, Nextcloud backups cannot be set up.
+
 ## 7. Settings
 
 | Setting | Default | Description |
 |---|---|---|
-| Language | Desktop language | Six languages; Petacore restarts to apply |
+| Language | Desktop language | Eight languages; Petacore restarts to apply |
 | Appearance | Follow System | Light, dark or as the desktop |
 | Focus mode | On | Dims lines outside the chosen section |
 | Smaller-upload warning | On | Warns when an upload is smaller than Drive's copy |
@@ -401,10 +462,14 @@ Virus Scan checks the project with the engines of VirusTotal before your users i
 | Ask before leaving with Esc | On | Confirmation for unsaved files |
 | Autosave | On, 10 minutes | Automatic snapshots |
 | GitHub | Not connected | Connect, disconnect, optional OAuth Client ID |
+| Where projects go | Google Drive | Google Drive or Nextcloud; the group below follows the choice |
 | Google Drive | Not connected | Connect, disconnect, fetch projects |
+| Nextcloud | Not connected | Certificate, account, backup password, folder |
+| Sync projects on their own (Nextcloud) | On; other computers checked every minute | Saves go up within seconds; 1, 5, 10 or 30 minutes for the check |
+| Encrypted backup (Nextcloud) | Every day | 6 or 12 hours, daily, weekly, or by hand |
 | Bring in changes | On, 10 minutes | Changes from your other computers |
 | Keep backups for | 30 days | 7, 30, 90, 365 days or forever |
-| Interface | Detected | GNOME or KDE Plasma |
+| Installation notice | On (once) | Reports this installation to Petacomm one time |
 
 ## 8. Security and privacy
 
@@ -415,7 +480,10 @@ Virus Scan checks the project with the engines of VirusTotal before your users i
 - Server logins use keys only; passphrases and two-factor codes are never stored.
 - The Sandbox has no network unless you open it; Live Server answers only this computer unless you share it.
 - Nothing is uploaded to VirusTotal without your consent.
+- Nextcloud's encrypted backups are encrypted on this computer; the server only ever holds ciphertext. The live copy is readable on the server, as a Drive copy is — an encrypted project never gets one. The client certificate's private key stays on this computer, encrypted, and server certificates are always verified.
+- Files travel over post-quantum key exchange (X25519 with ML-KEM-768) to Google Drive, Nextcloud, VirusTotal and your own servers whenever both ends support it. When one does not, the transfer still goes over today's encryption and Petacore says so; GitHub does not offer it over HTTPS yet.
 - Synchronisation never destroys a file: what it replaces is kept in Backups.
+- Petacore tells Petacomm once that it was installed: a random number, the version, the interface, the language and the distribution (for example “Ubuntu 26.04”), sent over HTTPS to heartbeat.kotechsoft.com. Nothing personal goes with it — no name, e-mail, hostname, project or file — and it is never repeated. It can be turned off in the first-start wizard and in Settings.
 
 ## 9. Troubleshooting
 
@@ -463,9 +531,10 @@ Virus Scan checks the project with the engines of VirusTotal before your users i
 | ~/.config/petacore | Settings (readable only by you) |
 | ~/.local/share/petacore/snapshots | Snapshots |
 | ~/.local/share/petacore/drive-backups | Backups of files replaced on this computer |
+| ~/.local/share/petacore/nextcloud | The Nextcloud client certificate (key encrypted) and backups waiting to finish |
 | <project>/versions | Release history (hidden from packages and git) |
 | <project>/.petacore | Next Updates plans |
-| Desktop keyring | GitHub sign-in, VirusTotal key |
+| Desktop keyring | GitHub sign-in, VirusTotal key, Nextcloud app password, backup password and key passphrase |
 
 ### 11.2 Uninstalling
 
@@ -473,30 +542,34 @@ Run `./uninstall.sh` from the Petacore folder, as yourself. Removing the program
 
 ## 12. Licence and copyright
 
-© Petacomm I.S. 2026. All rights reserved. Petacomm Petacore™ is a trademark of Petacomm I.S.
+© Petacomm I.S. 2026. All rights reserved. Petacomm Petacore is a trademark of Petacomm I.S. The name is written plainly, with no trademark sign.
 
 Petacore uses free and open-source components, which remain the property of their authors and are used under their own licences. GitHub, Google Drive, VirusTotal, GNOME, KDE Plasma, Ubuntu and Debian are trademarks of their respective owners.
 
-This manual describes Petacore 1.1 Beta 2. Features may change in later versions.
+This manual describes Petacore 1.1 Beta 3. Features may change in later versions.
 
 ## 13. Source layout
 
 ```
 petacore/
-├── petacore/                 # the application (GNOME build)
+├── petacore/                 # the application
 │   ├── main.py               # application entry point, About window
 │   ├── window.py             # main window, navigation, GitHub/Drive flows, autosave, auto-pull
 │   ├── pages.py              # every sidebar page
 │   ├── dialogs.py            # new/edit project, sign-in, publish, backups, settings, wizard
-│   ├── qt/                   # the KDE Plasma build: same features in Qt/PySide6
-│   ├── i18n.py               # string table for all six languages
+│   ├── i18n.py               # string table for all eight languages
 │   ├── config.py             # settings (~/.config/petacore, mode 0600)
 │   ├── secrets.py            # desktop keyring access
 │   ├── gitops.py             # git: clone, push, credential-safe askpass
 │   ├── github.py             # GitHub sign-in, repositories, releases
 │   ├── publish.py            # "Upload to GitHub": version names, push, release
 │   ├── gdrive.py             # Google Drive via rclone: sync, backups, auto-pull
+│   ├── sitearchive.py        # dated archives of a website, on Drive or Nextcloud
+│   ├── ncarchive.py          # the same archives' files moved over WebDAV
 │   ├── crypto.py             # encrypted Drive copies (rclone crypt)
+│   ├── pq.py                 # post-quantum key exchange: turned on, measured, reported
+│   ├── nextcloud.py          # encrypted backups to Nextcloud over a client certificate
+│   ├── ncsync.py             # the live copy of each project on Nextcloud
 │   ├── snapshots.py          # project snapshots and autosave
 │   ├── sandbox.py            # bubblewrap Sandbox
 │   ├── netwatch.py           # notices network attempts inside the Sandbox
@@ -510,6 +583,7 @@ petacore/
 │   ├── stats.py, sharecard.py# Overview figures and share posters
 │   ├── plans.py, docs.py     # Next Updates plans and attached documents
 │   ├── detect.py             # project and running-process detection
+│   ├── heartbeat.py          # one-time anonymous installation notice
 │   ├── launcher.py           # interface switching, package installation
 │   └── util.py               # helpers
 ├── data/                     # desktop entry and icons
@@ -520,10 +594,10 @@ petacore/
 
 ## 14. Development
 
-Run Petacore straight from the source folder with `./petacore-app`. The test suite covers credential handling, packaging, signing, the Sandbox, Drive backups, GitHub publishing, SSH hardening and every translation:
+Run Petacore straight from the source folder with `./petacore-app`. The test suite covers credential handling, packaging, signing, the Sandbox, Drive backups, GitHub publishing, SSH hardening, Nextcloud backups (against a local stand-in server, never the real one) and every translation:
 
 ```
 python3 security_tests.py
 ```
 
-All user-visible text lives in `petacore/i18n.py`; every key must exist in all six languages, and the tests enforce it.
+All user-visible text lives in `petacore/i18n.py`; every key must exist in all eight languages, and the tests enforce it.

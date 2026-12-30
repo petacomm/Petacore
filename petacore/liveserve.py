@@ -208,6 +208,31 @@ def lan_address():
         probe.close()
 
 
+def launch(root: str, port: int, host: str = "127.0.0.1"):
+    """Start the server for ``root`` in a process of its own; return it.
+
+    The child runs from Petacore's own folder, never from the site's.
+    ``python -m`` puts its working directory first on the import path, so
+    a server started inside the web root would import a ``petacore/``
+    folder or an ``argparse.py`` shipped with a cloned site in place of
+    the real ones — running the site's code as the user, outside the
+    sandbox, the moment Live Server is pressed. ``-P`` (Python 3.11+)
+    leaves the working directory off the path altogether; the explicit
+    PYTHONPATH is what lets the child find Petacore either way.
+    """
+    import subprocess
+    package_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = dict(os.environ)
+    env["PYTHONPATH"] = package_root + (
+        os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    flags = ["-P"] if sys.version_info >= (3, 11) else []
+    return subprocess.Popen(
+        [sys.executable, *flags, "-m", "petacore.liveserve",
+         os.path.abspath(root), "--port", str(port), "--host", host],
+        cwd=package_root, env=env,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def serve(root: str, port: int = DEFAULT_PORT, host: str = "127.0.0.1"):
     root = os.path.abspath(root)
     if not os.path.isdir(root):

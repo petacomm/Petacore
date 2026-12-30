@@ -48,6 +48,7 @@ import tempfile
 import threading
 import time
 
+from . import pq
 from .config import CONFIG_DIR
 
 KNOWN_HOSTS = os.path.join(CONFIG_DIR, "known_hosts")
@@ -582,10 +583,32 @@ class Session:
 
         The host key is checked first, separately, so an unknown or changed
         key is reported as exactly that rather than as a failed login.
+
+        The first try allows post-quantum key exchanges only, so success
+        proves one is in use. A server that knows none says so before anyone
+        is asked to log in, and only then is the older exchange allowed.
         """
         check_host(self.target)
         if self.connected():
             return
+        hybrids = [k for k in _choose("kex") if k in POST_QUANTUM]
+        if hybrids:
+            try:
+                # INFO, because at the usual ERROR ssh stops without a word
+                # when no exchange is shared, and that word is needed here.
+                self._connect(["-o", "KexAlgorithms=" + ",".join(hybrids),
+                               "-o", "LogLevel=INFO"])
+                pq.record(self.target["host"], True)
+                return
+            except RemoteError as error:
+                if not pq.ssh_refused(str(error)):
+                    raise
+        self._connect([])
+        pq.record(self.target["host"], False)
+
+    def _connect(self, first):
+        """`first` comes before the usual options: ssh keeps the first value
+        it is given for each."""
         bridge = AskpassBridge(self.handler)
         errors = tempfile.TemporaryFile(mode="w+")
         try:
@@ -594,7 +617,7 @@ class Session:
             # backgrounded process keeps it open, and a pipe would never
             # reach end-of-file.
             proc = subprocess.run(
-                self._ssh_base() + [
+                ["ssh"] + first + self._ssh_base()[1:] + [
                     "-o", "ControlMaster=yes",
                     "-o", f"ControlPersist={IDLE_SECONDS}",
                     "-N", "-f", "--", self._destination()],
@@ -911,24 +934,50 @@ def generate_key(path: str, passphrase: str, comment: str = "petacore"):
     if pid == 0:                                    # the child
         os.execvp("ssh-keygen", ["ssh-keygen", "-q", "-t", "ed25519",
                                  "-a", "100", "-f", path, "-C", comment])
-    buffer, answered = b"", 0
+    # Answer each prompt once it has been printed in full. Recent OpenSSH
+    # prints "passphrase" twice in its first prompt, and a terminal flushes
+    # anything typed ahead of a prompt — so counting the word, or writing
+    # both answers at once, left ssh-keygen waiting for an answer that had
+    # already been thrown away, and the window waited with it.
+    import select
+    import signal
+    pending, answered = b"", 0
     deadline = time.time() + 60
+    finished = False
     try:
         while time.time() < deadline:
+            ready, _w, _x = select.select([fd], [], [], 1)
+            if not ready:
+                continue
             try:
                 chunk = os.read(fd, 1024)
             except OSError:
+                finished = True
                 break
             if not chunk:
+                finished = True
                 break
-            buffer += chunk
-            while answered < 2 and buffer.lower().count(b"passphrase") \
-                    > answered:
+            pending += chunk
+            if answered < 2 and pending.rstrip().endswith(b":"):
                 os.write(fd, passphrase.encode() + b"\n")
                 answered += 1
+                pending = b""
     finally:
         os.close(fd)
+        if not finished:
+            # Out of time: do not leave a half-made key process behind.
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         _pid, status = os.waitpid(pid, 0)
+    if not finished:
+        for leftover in (path, path + ".pub"):
+            try:
+                os.remove(leftover)
+            except OSError:
+                pass
+        raise RemoteError("the key could not be created")
     if status != 0 or not os.path.exists(path + ".pub"):
         raise RemoteError("the key could not be created")
     with open(path + ".pub", encoding="utf-8") as f:
