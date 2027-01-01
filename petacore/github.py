@@ -345,6 +345,13 @@ def parse_remote(url):
     return owner, repo
 
 
+def parse_repo(text):
+    """(owner, repo) from what a person types: the repository's address, or
+    just "owner/name". None for anything else."""
+    text = (text or "").strip()
+    return parse_remote(text) or parse_remote("https://github.com/" + text)
+
+
 def repo_slug(name):
     """A folder name made acceptable as a repository name."""
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", (name or "").strip()).strip("-.")

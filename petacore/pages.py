@@ -2303,6 +2303,16 @@ class TerminalPage(Gtk.Box):
 from . import gpgsign  # noqa: E402
 
 
+def project_homepage(project):
+    """The project's page, for its packages. Where git really sends the
+    code wins over the address typed when the project was added."""
+    from . import gitops
+    url = gitops.remote_url(project["path"]) \
+        if gitops.is_repo(project["path"]) else ""
+    return debbuild.repo_homepage(url or project.get("repo_url"))
+
+
+
 class PackagePage(Gtk.Box):
     def __init__(self, window):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
@@ -2579,7 +2589,7 @@ class PackagePage(Gtk.Box):
                        else debbuild.build_rpm)
             path = builder(project["path"], out_dir, project["name"],
                            version, maint, desc, license_name,
-                           debbuild.repo_homepage(project.get("repo_url")))
+                           project_homepage(project))
             signed = None
             if config.get("sign_packages"):
                 key = gpgsign.signing_key(config.get("gpg_key"))
@@ -3481,7 +3491,7 @@ class VersionsPage(Gtk.Box):
                 project["path"], project["name"], number, channel, pre,
                 formats, self.maint_row.get_text(), self.desc_row.get_text(),
                 self._license_ids[self.license_row.get_selected()],
-                debbuild.repo_homepage(project.get("repo_url")),
+                project_homepage(project),
                 notes, sign, key_fpr)
             added = []
             if add_to_repo:

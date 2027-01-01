@@ -193,15 +193,17 @@ class PetacoreApp(Adw.Application):
         .petacore-veil-light { background-color: #fafafa; }
         .petacore-veil-dark  { background-color: #1e1e1e; }
 
+        /* The theme's own colours: with a fixed dark ground, the text of
+           a light desktop was black on black. */
         window.petacore-setup {
-            background-color: #1a1a1a;
+            background-color: @window_bg_color;
         }
         window.petacore-setup headerbar {
-            background-color: #1a1a1a;
+            background-color: @window_bg_color;
             box-shadow: none;
         }
         .petacore-setup-card {
-            background-color: #2d2d2d;
+            background-color: @card_bg_color;
             border-radius: 16px;
         }
         window.petacore-setup,
@@ -229,7 +231,7 @@ class PetacoreApp(Adw.Application):
             application_icon="io.petacore.Petacore",
             version=VERSION,
             developer_name="Petacore",
-            license_type=0,
+            license_type=Gtk.License.GPL_3_0_ONLY,
             comments=_("about_comment"),
             website="https://github.com",
         )

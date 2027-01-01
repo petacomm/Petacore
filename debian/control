@@ -1,0 +1,17 @@
+# What Petacore needs when it is installed from its .deb. Petacore reads
+# this file when it builds the package (debbuild.py); install.sh installs
+# the same list.
+Source: petacore
+Section: devel
+Priority: optional
+Maintainer: Petacomm I.S.
+Homepage: https://github.com/petacomm/Petacore
+
+Package: petacore
+Architecture: all
+Depends: python3, python3-gi, python3-cairo, python3-cryptography,
+ gir1.2-gtk-4.0, gir1.2-adw-1, gir1.2-vte-3.91, gir1.2-gtksource-5,
+ gir1.2-webkit-6.0, git, dpkg, dpkg-dev, gnupg
+Recommends: rpm, gh, rclone, bubblewrap, librsvg2-bin, fonts-ubuntu,
+ apt-utils, rsync, libsecret-tools, openssh-client
+Description: desktop workbench for building and shipping Linux software

@@ -138,7 +138,7 @@ def _developer_name(maintainer: str) -> str:
 
 def _metainfo(app_id: str, pkg: str, name: str, summary: str,
               license_name: str, maintainer: str, version: str,
-              homepage: str = "") -> str:
+              homepage: str = "", launchable: str = None) -> str:
     """Software centres warn when there is no homepage, so one is always
     written: the project's own repository when it has one."""
     """AppStream metainfo — what a software centre actually reads."""
@@ -146,9 +146,15 @@ def _metainfo(app_id: str, pkg: str, name: str, summary: str,
     today = datetime.date.today().isoformat()
     homepage = (homepage or "").strip() or "https://petacomm.com"
     url = f'  <url type="homepage">{_xml(homepage)}</url>\n'
+    if launchable is None:
+        launchable = f"{pkg}.desktop"
+    # A package with nothing to start must not promise a menu entry.
+    kind = "desktop-application" if launchable else "generic"
+    launch = (f'  <launchable type="desktop-id">{_xml(launchable)}'
+              '</launchable>\n' if launchable else "")
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
-        f'<component type="desktop-application">\n'
+        f'<component type="{kind}">\n'
         f'  <id>{_xml(app_id)}</id>\n'
         f'  <name>{_xml(name)}</name>\n'
         f'  <summary>{_xml(summary)}</summary>\n'
@@ -159,7 +165,7 @@ def _metainfo(app_id: str, pkg: str, name: str, summary: str,
         f'  </developer>\n'
         f'  <description>\n    <p>{_xml(summary)}</p>\n'
         f'    <p>Packaged with Petacore.</p>\n  </description>\n'
-        f'  <launchable type="desktop-id">{_xml(pkg)}.desktop</launchable>\n'
+        f'{launch}'
         f'{url}'
         f'  <releases>\n'
         f'    <release version="{_xml(version)}" date="{today}"/>\n'
@@ -169,18 +175,204 @@ def _metainfo(app_id: str, pkg: str, name: str, summary: str,
     )
 
 
-def _desktop_entry(pkg: str, name: str, summary: str) -> str:
-    """A desktop entry, so the launchable the metadata points at exists."""
+# --------------------------------------------------------------------------- #
+# What the package starts, and how the menu shows it
+# --------------------------------------------------------------------------- #
+_PLAIN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
+_ICON_SIZE = re.compile(r"(\d+x\d+|scalable)")
+
+
+def _plain_file(path: str) -> bool:
+    return os.path.isfile(path) and not os.path.islink(path)
+
+
+def _own_desktop(root: str):
+    """The project's own .desktop file, when it ships exactly one in a usual
+    place; None otherwise."""
+    for folder in ("", "data", "packaging", "debian"):
+        base = os.path.join(root, folder)
+        if not os.path.isdir(base):
+            continue
+        found = [n for n in sorted(os.listdir(base))
+                 if n.endswith(".desktop") and _PLAIN_NAME.fullmatch(n)
+                 and _plain_file(os.path.join(base, n))]
+        if len(found) == 1:
+            return os.path.join(base, found[0])
+    return None
+
+
+def _desktop_value(text: str, key: str) -> str:
+    """A key of the [Desktop Entry] group."""
+    group = ""
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            group = line
+        elif group == "[Desktop Entry]" and line.partition("=")[0] == key:
+            return line.partition("=")[2].strip()
+    return ""
+
+
+def _start_command(root: str, pkg: str, hint: str = "") -> str:
+    """The command that starts the installed project, or "" when there is
+    nothing in it that looks like a program.
+
+    `root` is the project as it will be installed. The names tried are the
+    one the project's own .desktop file gives, the package's name, and the
+    usual ones. A folder never counts: a Python project called demo has a
+    folder demo, and pointing the menu there started nothing.
+    """
+    stems = [s for s in (hint, pkg, pkg + "-app", "run", "start", "main",
+                         "app") if s and _PLAIN_NAME.fullmatch(s)]
+    for stem in stems:
+        for rel in (stem, "bin/" + stem, stem + ".py", stem + ".sh"):
+            path = os.path.join(root, rel)
+            if not _plain_file(path):
+                continue
+            installed = f"/opt/{pkg}/{rel}"
+            with open(path, "rb") as f:
+                head = f.read(4)
+            if os.access(path, os.X_OK) and (head.startswith(b"#!")
+                                             or head == b"\x7fELF"):
+                return installed
+            if rel.endswith(".py"):
+                return f"/usr/bin/python3 {installed}"
+            if rel.endswith(".sh"):
+                return f"/bin/bash {installed}"
+    return ""
+
+
+def _desktop_entry(name: str, summary: str, command: str,
+                   icon: str) -> str:
     return (
         "[Desktop Entry]\n"
         "Type=Application\n"
-        f"Name={name}\n"
+        f"Name={_safe_line(name, 'Application')}\n"
         f"Comment={summary}\n"
-        f"Exec=/opt/{pkg}/{pkg}\n"
-        f"Icon={pkg}\n"
+        f"Exec={command}\n"
+        f"Icon={icon}\n"
         "Terminal=false\n"
         "Categories=Development;\n"
     )
+
+
+def _retarget(text: str, command: str) -> str:
+    """The project's own desktop entry, starting the installed program.
+    Arguments such as %U are kept."""
+    lines = []
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key.strip() == "Exec":
+            rest = value.strip().partition(" ")[2].strip()
+            line = f"Exec={command} {rest}".rstrip()
+        elif sep and key.strip() in ("TryExec", "Path"):
+            continue
+        lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
+def _install_icons(root: str, staging: str, source: str, target: str) -> bool:
+    """Put the project's icon where every desktop looks for it. `source` is
+    the name it has in the project, `target` the one the menu asks for."""
+    if not _PLAIN_NAME.fullmatch(source):
+        return False
+    share = os.path.join(staging, "usr", "share")
+    done = False
+
+    def put(path, *where):
+        nonlocal done
+        folder = os.path.join(share, *where)
+        os.makedirs(folder, exist_ok=True)
+        out = os.path.join(folder, target + os.path.splitext(path)[1])
+        shutil.copyfile(path, out)
+        os.chmod(out, 0o644)
+        done = True
+
+    for base in ("data/icons", "icons", "data/icons/hicolor",
+                 "icons/hicolor"):
+        folder = os.path.join(root, base)
+        if not os.path.isdir(folder):
+            continue
+        for size in sorted(os.listdir(folder)):
+            if not _ICON_SIZE.fullmatch(size):
+                continue
+            for sub in ("", "apps"):
+                for ext in (".png", ".svg"):
+                    path = os.path.join(folder, size, sub, source + ext)
+                    if _plain_file(path):
+                        put(path, "icons", "hicolor", size, "apps")
+    if not done:
+        for folder in ("", "data", "assets", "icons"):
+            for ext in (".svg", ".png"):
+                path = os.path.join(root, folder, source + ext)
+                if not done and _plain_file(path):
+                    if ext == ".svg":
+                        put(path, "icons", "hicolor", "scalable", "apps")
+                    else:
+                        put(path, "pixmaps")
+    return done
+
+
+# One package, as a control file may name it: "a", "a (>= 1.2)", "a | b".
+_DEP = r"[a-z0-9][a-z0-9+.-]+(?::any)?(?: \((?:<<|<=|=|>=|>>) [A-Za-z0-9.+~:-]+\))?"
+_DEPENDENCY = re.compile(rf"{_DEP}(?: \| {_DEP})*")
+
+
+def _dependencies(root: str, command: str):
+    """(Depends, Recommends) for the package.
+
+    A project that knows what it needs says so in debian/control, the file
+    Debian itself uses; anything there that is not a plain package name is
+    left out. Without one, a program started with Python needs Python.
+    """
+    fields = {"Depends": [], "Recommends": []}
+    path = os.path.join(root, "debian", "control")
+    if _plain_file(path):
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.read(64 * 1024).splitlines()
+        key = ""
+        for line in lines:
+            if line.startswith("#"):
+                continue
+            if not line.strip():
+                key = ""
+                continue
+            if line[:1] in " \t":
+                value = line
+            else:
+                key, _sep, value = line.partition(":")
+            if key not in fields:
+                continue
+            for item in value.split(","):
+                item = " ".join(item.split())
+                if _DEPENDENCY.fullmatch(item) and item not in fields[key]:
+                    fields[key].append(item)
+    if not fields["Depends"] and command:
+        first = command.split()[0]
+        script = os.path.join(root, command.split("/", 3)[-1])
+        shebang = b""
+        if first.startswith("/opt/") and _plain_file(script):
+            with open(script, "rb") as f:
+                shebang = f.readline(200)
+        if "python3" in first or b"python3" in shebang:
+            fields["Depends"].append("python3")
+    return fields["Depends"], fields["Recommends"]
+
+
+def _leave_private_out(project_path: str, install_root: str):
+    """Files the project marks export-ignore in .gitattributes are its own
+    notes, not part of what it ships."""
+    from . import gitops
+    for rel in gitops.private_paths(project_path):
+        target = os.path.join(install_root, rel)
+        if _inside(install_root, os.path.dirname(target)) \
+                and os.path.lexists(target) and not (
+                    os.path.isdir(target) and not os.path.islink(target)):
+            os.remove(target)
+            parent = os.path.dirname(target)
+            while parent != install_root and not os.listdir(parent):
+                os.rmdir(parent)
+                parent = os.path.dirname(parent)
 
 
 def _xml(value: str) -> str:
@@ -252,25 +444,52 @@ def repo_homepage(repo_url: str) -> str:
 def _write_appstream(staging: str, pkg: str, name: str, summary: str,
                      license_name: str, maintainer: str, version: str,
                      homepage: str = "") -> str:
-    """Place the metainfo and desktop entry where a software centre looks.
+    """Place the metainfo, the desktop entry and the icon where a software
+    centre and the applications menu look. Returns the command that starts
+    the program, "" when the project has none.
 
-    Both go under /usr/share so the centre indexes them; the application
-    itself stays under /opt with the rest of the project."""
+    They go under /usr/share; the application itself stays under /opt with
+    the rest of the project. A project that ships its own desktop entry
+    keeps it, under its own file name: a running window is matched to its
+    menu entry by that name."""
+    root = os.path.join(staging, "opt", pkg)
+    own = _own_desktop(root)
+    text = ""
+    if own:
+        with open(own, encoding="utf-8", errors="replace") as f:
+            text = f.read(64 * 1024)
+    hint = _desktop_value(text, "Exec").split(" ")[0].rsplit("/", 1)[-1]
+    command = _start_command(root, pkg, hint)
+
     app_id = f"io.petacore.{re.sub(r'[^A-Za-z0-9]', '', pkg) or 'app'}"
+    launchable = ""
+    if command:
+        launchable = f"{pkg}.desktop"
+        icon = _desktop_value(text, "Icon")
+        if own:
+            launchable = os.path.basename(own)
+            app_id = launchable[:-len(".desktop")]
+            entry = _retarget(text, command)
+            _install_icons(root, staging, icon, icon)
+        else:
+            known = any(_install_icons(root, staging, n, pkg)
+                        for n in (pkg, "icon", "logo"))
+            entry = _desktop_entry(
+                name, summary, command,
+                pkg if known else "application-x-executable")
+        desktop_dir = os.path.join(staging, "usr", "share", "applications")
+        os.makedirs(desktop_dir, exist_ok=True)
+        with open(os.path.join(desktop_dir, launchable), "w",
+                  encoding="utf-8") as f:
+            f.write(entry)
 
     meta_dir = os.path.join(staging, "usr", "share", "metainfo")
     os.makedirs(meta_dir, exist_ok=True)
     meta_path = os.path.join(meta_dir, f"{app_id}.metainfo.xml")
     with open(meta_path, "w", encoding="utf-8") as f:
         f.write(_metainfo(app_id, pkg, name, summary, license_name,
-                          maintainer, version, homepage))
-
-    desktop_dir = os.path.join(staging, "usr", "share", "applications")
-    os.makedirs(desktop_dir, exist_ok=True)
-    with open(os.path.join(desktop_dir, f"{pkg}.desktop"), "w",
-              encoding="utf-8") as f:
-        f.write(_desktop_entry(pkg, name, summary))
-    return app_id
+                          maintainer, version, homepage, launchable))
+    return command
 
 
 def build_deb(project_path: str, out_dir: str, name: str, version: str,
@@ -299,6 +518,11 @@ def build_deb(project_path: str, out_dir: str, name: str, version: str,
             ignore=_package_ignore,
             symlinks=True,
         )
+        _leave_private_out(project_path, install_root)
+        command = _write_appstream(staging, pkg, name, description,
+                                   license_name, maintainer, version,
+                                   homepage)
+        depends, recommends = _dependencies(install_root, command)
 
         size_kb = 0
         for root, _dirs, files in os.walk(install_root):
@@ -316,6 +540,9 @@ def build_deb(project_path: str, out_dir: str, name: str, version: str,
             f"Priority: optional\n"
             f"Architecture: all\n"
             f"Installed-Size: {max(size_kb, 1)}\n"
+            + (f"Depends: {', '.join(depends)}\n" if depends else "")
+            + (f"Recommends: {', '.join(recommends)}\n" if recommends else "")
+            +
             f"Maintainer: {maintainer}\n"
             # Homepage is a real Debian field and is one of the few things a
             # software centre can read before the package is installed.
@@ -330,13 +557,22 @@ def build_deb(project_path: str, out_dir: str, name: str, version: str,
         with open(os.path.join(debian_dir, "control"), "w", encoding="utf-8") as f:
             f.write(control)
 
-        _write_appstream(staging, pkg, name, description, license_name,
-                         maintainer, version, homepage)
-
         os.makedirs(out_dir, exist_ok=True)
         out_file = os.path.join(out_dir, f"{pkg}_{version}_all.deb")
         if not _inside(out_dir, out_file):
             raise DebError("refusing to write outside the chosen folder")
+
+        # The files will belong to root: nobody else may write to them,
+        # whatever this computer's umask was. (mkdtemp also makes the top
+        # folder private, which a package's must not be.)
+        os.chmod(staging, 0o755)
+        for base, dirs, files in os.walk(staging):
+            for entry in dirs + files:
+                path = os.path.join(base, entry)
+                if not os.path.islink(path):
+                    mode = os.stat(path).st_mode
+                    os.chmod(path, (mode & 0o755) | 0o044
+                             | (0o111 if entry in dirs else 0))
 
         proc = subprocess.run(
             ["dpkg-deb", "--build", "--root-owner-group", staging, out_file],
@@ -371,6 +607,7 @@ def build_rpm(project_path: str, out_dir: str, name: str, version: str,
         shutil.copytree(project_path, payload,
                         ignore=_package_ignore,
                         symlinks=True)
+        _leave_private_out(project_path, payload)
 
         spec = os.path.join(top, "SPECS", f"{pkg}.spec")
         with open(spec, "w", encoding="utf-8") as f:

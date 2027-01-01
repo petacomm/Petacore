@@ -1900,7 +1900,7 @@ check("a built version not yet on GitHub is suggested first",
       _pb.suggest_for([("1.0", "beta", "2")], [("1.0", "beta", "1")])[0]
       == ("1.0", "beta", "2"))
 from petacore import __version__ as _pv  # noqa: E402
-check("Petacore itself is 1.1 Beta 3", _pv == "1.1 Beta 3")
+check("Petacore itself is 1.1 Beta 3.1", _pv == "1.1 Beta 3.1")
 
 # -- publishing, against a local stand-in for GitHub ------------------------------
 _pd = tempfile.mkdtemp()
@@ -4453,6 +4453,227 @@ else:
          "this ssh knows none")
 PQ.unlisten(_pq_told.append)
 shutil.rmtree(_pq_dir, ignore_errors=True)
+
+# --------------------------------------------------------------------------- #
+section("31. A package starts the program it carries")
+# --------------------------------------------------------------------------- #
+# The menu entry used to point at /opt/<name>/<name>, which in a Python
+# project is usually a folder: the package installed and nothing opened.
+import re                     # noqa: E402
+_pk_dir = tempfile.mkdtemp()
+
+
+def _pk_build(name, files, **kw):
+    """Build a .deb of `files` and unpack it. {path: text}; a path ending in
+    "*" is made executable."""
+    src = tempfile.mkdtemp(dir=_pk_dir)
+    for rel, text in files.items():
+        path = os.path.join(src, rel.rstrip("*"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+        if rel.endswith("*"):
+            os.chmod(path, 0o755)
+    if kw.get("git"):
+        subprocess.run(["git", "init", "-q", src], check=True)
+        subprocess.run(["git", "add", "-A"], cwd=src, check=True)
+    out = tempfile.mkdtemp(dir=_pk_dir)
+    deb = debbuild.build_deb(src, out, name, "1.0", "A <a@b.c>", "A thing",
+                             "MIT")
+    root = tempfile.mkdtemp(dir=_pk_dir)
+    subprocess.run(["dpkg-deb", "-x", deb, root], check=True)
+    control = subprocess.run(["dpkg-deb", "-f", deb], capture_output=True,
+                             text=True).stdout
+    apps = os.path.join(root, "usr/share/applications")
+    entries = {n: open(os.path.join(apps, n)).read()
+               for n in (os.listdir(apps) if os.path.isdir(apps) else [])}
+    meta_dir = os.path.join(root, "usr/share/metainfo")
+    meta_text = "".join(open(os.path.join(meta_dir, n)).read()
+                        for n in os.listdir(meta_dir))
+    return root, control, entries, meta_text
+
+
+def _pk_exec(entry):
+    return re.search(r"^Exec=(.*)$", entry, re.M).group(1)
+
+
+if _sh20.which("dpkg-deb"):
+    _pk = _pk_build("demo", {"demo/__init__.py": "", "demo-app*":
+                             "#!/usr/bin/env python3\nprint('ran')\n"})
+    check("a folder named like the package is not what the menu starts",
+          _pk_exec(_pk[2]["demo.desktop"]) == "/opt/demo/demo-app",
+          str(_pk[2]))
+    check("a program in Python asks for Python",
+          "Depends: python3\n" in _pk[1], _pk[1])
+    check("only root may change what was installed",
+          not any(os.stat(os.path.join(b, n)).st_mode & 0o022
+                  for b, d, f in os.walk(os.path.join(_pk[0], "opt"))
+                  for n in d + f)
+          and os.access(os.path.join(_pk[0], "opt/demo/demo-app"), os.X_OK))
+    _pk = _pk_build("demo", {"main.py": "print(1)\n"})
+    check("a plain script is started with its interpreter",
+          _pk_exec(_pk[2]["demo.desktop"])
+          == "/usr/bin/python3 /opt/demo/main.py")
+    _pk = _pk_build("demo", {"demo.py/notes.txt": "x", "lib.c": "int a;\n"})
+    check("a project with nothing to start gets no menu entry",
+          not _pk[2] and "launchable" not in _pk[3]
+          and 'type="generic"' in _pk[3], str(_pk[2]))
+    _pk = _pk_build("demo", {
+        "bin/tool*": "#!/bin/sh\n", "icons/48x48/org.x.Demo.png": "png",
+        "data/org.x.Demo.desktop":
+            "[Desktop Entry]\nType=Application\nName=My Demo\n"
+            "Name[tr]=Demom\nExec=tool --open %U\nTryExec=tool\n"
+            "Icon=org.x.Demo\n"})
+    _pk_own = _pk[2].get("org.x.Demo.desktop", "")
+    check("the project's own menu entry is kept, pointing at the program",
+          list(_pk[2]) == ["org.x.Demo.desktop"]
+          and _pk_exec(_pk_own) == "/opt/demo/bin/tool --open %U"
+          and "Name[tr]=Demom" in _pk_own and "TryExec" not in _pk_own,
+          str(_pk[2]))
+    check("its icon goes where the desktop looks for it",
+          os.path.isfile(os.path.join(
+              _pk[0], "usr/share/icons/hicolor/48x48/apps/org.x.Demo.png"))
+          and ">org.x.Demo.desktop</launchable>" in _pk[3])
+    _pk = _pk_build("demo", {
+        "main.py": "print(1)\n", "debian/control":
+            "Source: demo\n\nPackage: demo\nDepends: python3 (>= 3.9), git,\n"
+            " ${misc:Depends}, bad name, x; rm -rf /,\n git | mercurial\n"
+            "Recommends: rclone\nDescription: x\n"})
+    check("what debian/control asks for is asked of apt, and nothing else",
+          "\nDepends: python3 (>= 3.9), git, git | mercurial\n" in _pk[1]
+          and "\nRecommends: rclone\n" in _pk[1]
+          and "rm -rf" not in _pk[1], _pk[1])
+    _pk = _pk_build("demo", {
+        "main.py": "print(1)\n", "NOTES.md": "mine", "server/a/b.txt": "mine",
+        ".gitattributes": "NOTES.md export-ignore\nserver export-ignore\n"},
+        git=True)
+    check("files marked export-ignore stay out of the package",
+          not os.path.exists(os.path.join(_pk[0], "opt/demo/NOTES.md"))
+          and not os.path.exists(os.path.join(_pk[0], "opt/demo/server"))
+          and os.path.isfile(os.path.join(_pk[0], "opt/demo/main.py")))
+
+    _pk_src = os.path.dirname(os.path.abspath(__file__))
+    _pk_deb = debbuild.build_deb(_pk_src, tempfile.mkdtemp(dir=_pk_dir),
+                                 "petacore", "1.0", "P", "Petacore",
+                                 "GPL-3.0-only")
+    _pk_root = tempfile.mkdtemp(dir=_pk_dir)
+    subprocess.run(["dpkg-deb", "-x", _pk_deb, _pk_root], check=True)
+    _pk_entry = open(os.path.join(
+        _pk_root, "usr/share/applications/io.petacore.Petacore.desktop")
+    ).read()
+    _pk_start = _pk_root + _pk_exec(_pk_entry)
+    check("Petacore's own package starts Petacore",
+          os.access(_pk_start, os.X_OK) and os.path.isfile(_pk_start)
+          and "petacore.main" in open(_pk_start).read(), _pk_entry)
+    _pk_fields = subprocess.run(["dpkg-deb", "-f", _pk_deb],
+                                capture_output=True, text=True).stdout
+    _pk_named = set(re.findall(r"[a-z0-9][a-z0-9+.-]+", " ".join(
+        line.partition(":")[2] for line in _pk_fields.splitlines()
+        if line.startswith(("Depends:", "Recommends:")))))
+    _pk_script = open(os.path.join(_pk_src, "install.sh")).read()
+    _pk_wanted = set(" ".join(re.findall(
+        r'^(?:COMMON|GNOME_PKGS)="([^"]*)"', _pk_script, re.M)).split())
+    check("the package asks for everything install.sh installs",
+          len(_pk_wanted) > 15 and not _pk_wanted - _pk_named,
+          str(_pk_wanted - _pk_named))
+else:
+    skip("package contents", "dpkg-deb not installed")
+shutil.rmtree(_pk_dir, ignore_errors=True)
+
+_lic_root = os.path.dirname(os.path.abspath(__file__))
+_lic_texts = [open(os.path.join(_lic_root, n), encoding="utf-8").read()
+              for n in ("README.md", "petacore/dialogs.py",
+                        "petacore/main.py")]
+check("one licence everywhere: GPL-3.0",
+      "Version 3, 29 June 2007" in open(os.path.join(
+          _lic_root, "LICENSE"), encoding="utf-8").read()
+      and not any("rights reserved" in t.lower() for t in _lic_texts)
+      and "GPL-3.0-only" in _lic_texts[0] and "GPL-3.0" in _lic_texts[1]
+      and "GPL_3_0_ONLY" in _lic_texts[2])
+
+# --------------------------------------------------------------------------- #
+section("32. Publishing to a repository with a history of its own")
+# --------------------------------------------------------------------------- #
+from petacore import github  # noqa: E402
+_sn = tempfile.mkdtemp()
+
+
+def _sg(*args, cwd):
+    return subprocess.run(
+        ["git", "-c", "user.name=T", "-c", "user.email=t@t", *args], cwd=cwd,
+        check=True, capture_output=True, text=True).stdout.strip()
+
+
+_sn_bare, _sn_old = os.path.join(_sn, "r.git"), os.path.join(_sn, "old")
+_sg("init", "-q", "--bare", "-b", "main", _sn_bare, cwd=_sn)
+_sg("clone", "-q", _sn_bare, _sn_old, cwd=_sn)
+open(os.path.join(_sn_old, "app.py"), "w").write("old\n")
+_sg("add", "-A", cwd=_sn_old)
+_sg("commit", "-qm", "Beta 1", cwd=_sn_old)
+_sg("push", "-q", "origin", "HEAD:main", cwd=_sn_old)
+_sn_first = _sg("rev-parse", "HEAD", cwd=_sn_old)
+
+_sn_new = os.path.join(_sn, "new")
+os.makedirs(os.path.join(_sn_new, "notes"))
+for _n, _t in (("app.py", "new\n"), ("notes/plan.txt", "mine\n"),
+               (".gitattributes", "notes export-ignore\n"
+                                  ".gitattributes export-ignore\n")):
+    open(os.path.join(_sn_new, _n), "w").write(_t)
+gitops.init(_sn_new, _sn_bare)
+_sg("add", "-A", cwd=_sn_new)
+_sg("commit", "-qm", "mine", cwd=_sn_new)
+_sn_head = _sg("rev-parse", "HEAD", cwd=_sn_new)
+
+try:
+    gitops.push_branch(_sn_new, "", "main", "Beta 2")
+    _sn_stopped = ""
+except gitops.GitError as e:
+    _sn_stopped = str(e)
+check("an unrelated repository is refused, not replaced",
+      _sn_stopped == "diverged"
+      and _sg("rev-parse", "main", cwd=_sn_bare) == _sn_first
+      and _sg("rev-parse", "HEAD", cwd=_sn_new) == _sn_head)
+
+gitops.remember_published(_sn_new, _sn_first)
+_sn_commit, _k = gitops.push_branch(_sn_new, "", "main", "Beta 2")
+check("the repository it publishes to gets one commit on top of the last",
+      _sg("rev-parse", "main", cwd=_sn_bare) == _sn_commit
+      and _sg("rev-parse", "main^", cwd=_sn_bare) == _sn_first
+      and _sg("show", "main:app.py", cwd=_sn_bare) == "new")
+check("private files stay here",
+      _sg("ls-tree", "-r", "--name-only", "main", cwd=_sn_bare) == "app.py"
+      and os.path.isfile(os.path.join(_sn_new, "notes", "plan.txt")))
+check("the project's own history is not touched",
+      _sg("rev-parse", "HEAD", cwd=_sn_new) == _sn_head
+      and not _sg("status", "--porcelain", cwd=_sn_new))
+check("with nothing new, no empty commit is made",
+      gitops.push_branch(_sn_new, "", "main", "again")[0] == _sn_commit)
+open(os.path.join(_sn_new, "app.py"), "w").write("newer\n")
+_sn_second = gitops.push_branch(_sn_new, "", "main", "Beta 3")[0]
+check("the next release goes on top of that one",
+      _sg("rev-parse", "main^", cwd=_sn_bare) == _sn_commit != _sn_second
+      and _sg("show", "main:app.py", cwd=_sn_bare) == "newer")
+_sg("pull", "-q", "origin", "main", cwd=_sn_old)
+open(os.path.join(_sn_old, "b.txt"), "w").write("someone else\n")
+_sg("add", "-A", cwd=_sn_old)
+_sg("commit", "-qm", "theirs", cwd=_sn_old)
+_sg("push", "-q", "origin", "HEAD:main", cwd=_sn_old)
+try:
+    gitops.push_branch(_sn_new, "", "main", "Beta 4")
+    _sn_stopped = ""
+except gitops.GitError as e:
+    _sn_stopped = str(e)
+check("once someone else has added to it, it stops again",
+      _sn_stopped == "diverged"
+      and _sg("show", "main:b.txt", cwd=_sn_bare) == "someone else")
+shutil.rmtree(_sn, ignore_errors=True)
+
+check("a repository is accepted as an address or as owner/name",
+      github.parse_repo("petacomm/Petacore") == ("petacomm", "Petacore")
+      and github.parse_repo(" https://github.com/a/b.git ") == ("a", "b")
+      and github.parse_repo("git@github.com:a/b") == ("a", "b")
+      and github.parse_repo("https://example.com/a/b") is None
+      and github.parse_repo("a/b/c") is None and github.parse_repo("") is None)
 
 # --------------------------------------------------------------------------- #
 print()

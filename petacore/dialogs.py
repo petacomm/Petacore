@@ -761,7 +761,21 @@ class PublishDialog(Adw.Window):
                                       css_classes=["suggested-action", "pill"])
         self.connect_btn.connect("clicked", lambda *a: self._sign_in())
         self.account_row.add_suffix(self.connect_btn)
+        self.change_btn = Gtk.ToggleButton(
+            icon_name="document-edit-symbolic", valign=Gtk.Align.CENTER,
+            tooltip_text=_("pub_change_repo"), css_classes=["flat"])
+        self.change_btn.connect("toggled", self._change_repo)
+        self.account_row.add_suffix(self.change_btn)
         account.add(self.account_row)
+        # A project can have been tied to the wrong repository; this is
+        # where that is seen, so this is where it is put right.
+        self.address_row = Adw.EntryRow(title=_("pub_repo_address"),
+                                        show_apply_button=True,
+                                        visible=False)
+        self.address_row.connect("apply", lambda *a: self._set_address())
+        self.address_row.connect(
+            "changed", lambda *a: self.address_row.remove_css_class("error"))
+        account.add(self.address_row)
         # GitHub's https servers know no post-quantum key exchange yet. The
         # row appears once a connection has shown it, and stays readable
         # while publishing, which the main window's message would not be.
@@ -895,7 +909,51 @@ class PublishDialog(Adw.Window):
             self.account_row.set_subtitle("/".join(self._where))
         else:
             self.account_row.set_subtitle(_("pub_new_repo"))
+        self.change_btn.set_visible(bool(self._where or self._remote_error))
         self._validate()
+
+    def _change_repo(self, button):
+        on = button.get_active()
+        if on:
+            self.address_row.set_text(
+                "/".join(self._where) if self._where else "")
+        self.address_row.set_visible(on)
+        if on:
+            self.address_row.grab_focus()
+
+    def _set_address(self):
+        """Tie the project to another GitHub repository. Only the address
+        changes here; nothing is sent until Publish is pressed."""
+        where = github.parse_repo(self.address_row.get_text())
+        if not where:
+            self.address_row.add_css_class("error")
+            self._set_status(_("pub_err_address"), error=True)
+            return
+        token = self._token()
+
+        def done(found, error):
+            self.address_row.set_sensitive(True)
+            if error is not None:
+                self.address_row.add_css_class("error")
+                missing = getattr(error, "status", 0) == 404
+                self._set_status(
+                    _("pub_err_no_repo", repo="/".join(where)) if missing
+                    else _("pub_failed", err=error), error=True)
+                return
+            # GitHub's own spelling, and the new name if it was renamed
+            owner, _sep, repo = found["full_name"].partition("/")
+            url = f"https://github.com/{owner}/{repo}.git"
+            gitops.set_remote(self._path, url)
+            config.set_project_field(self._path, "repo_url", url)
+            self._where = (owner, repo)
+            self._remote_error = ""
+            self.repo_group.set_visible(False)
+            self.change_btn.set_active(False)
+            self._set_status("")
+            self._show_account()
+            self._fetch_released()
+        self.address_row.set_sensitive(False)
+        run_async(lambda: github.get_repo(token, *where), done)
 
     def _sign_in(self, then=None):
         def done():
@@ -1944,7 +2002,7 @@ class PreferencesDialog(Adw.PreferencesWindow):
 # --------------------------------------------------------------------------- #
 # Setup wizard — DaVinci/Creo-style first-run installer screen, GNOME-native
 # --------------------------------------------------------------------------- #
-COPYRIGHT = "© Petacomm I.S. 2026 All Rights Reserved"
+COPYRIGHT = "© Petacomm I.S. 2026 · GPL-3.0"
 
 
 class SetupWizard(Adw.Window):

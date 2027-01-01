@@ -15,7 +15,7 @@ class GitError(Exception):
     pass
 
 
-def _run(args, cwd=None, env=None, timeout=300):
+def _run(args, cwd=None, env=None, timeout=300, feed=None):
     try:
         proc = subprocess.run(
             ["git"] + args,
@@ -24,6 +24,7 @@ def _run(args, cwd=None, env=None, timeout=300):
             capture_output=True,
             text=True,
             timeout=timeout,
+            input=feed,
         )
     except FileNotFoundError:
         raise GitError("git is not installed")
@@ -243,6 +244,77 @@ def _staged(path: str) -> bool:
 BRANCH = re.compile(r"^(?!-)(?!.*\.\.)(?!.*//)[A-Za-z0-9._/-]{1,100}(?<![./])$")
 
 
+def private_paths(path: str):
+    """Tracked files the project keeps to itself: the ones .gitattributes
+    marks export-ignore, git's own word for "not part of a release"."""
+    if not (is_repo(path)
+            and os.path.isfile(os.path.join(path, ".gitattributes"))):
+        return []
+    try:
+        files = [f for f in _run(["ls-files", "-z"], cwd=path).split("\0")
+                 if f]
+        names = set(files)
+        for name in files:       # a mark on a folder covers what is in it
+            while "/" in name:
+                name = name.rsplit("/", 1)[0]
+                names.add(name)
+        out = _run(["check-attr", "-z", "--stdin", "export-ignore"],
+                   cwd=path, feed="\0".join(sorted(names)) + "\0")
+    except GitError:
+        return []
+    fields = out.split("\0")
+    marked = {fields[i] for i in range(0, len(fields) - 2, 3)
+              if fields[i + 2] == "set"}
+
+    def kept(name):
+        while name:
+            if name in marked:
+                return True
+            name = name.rpartition("/")[0]
+        return False
+    return [f for f in files if kept(f)]
+
+
+_PUBLISHED = "petacore.published"
+
+
+def remember_published(path: str, commit: str):
+    """`commit` is what this project last put on GitHub as a snapshot."""
+    _run(["config", "--local", _PUBLISHED, commit], cwd=path)
+
+
+def _last_published(path: str) -> str:
+    try:
+        return _run(["config", "--local", "--get", _PUBLISHED], cwd=path)
+    except GitError:
+        return ""
+
+
+def _related(path: str, other: str) -> bool:
+    try:
+        return bool(_run(["merge-base", "HEAD", other], cwd=path))
+    except GitError:
+        return False
+
+
+def _snapshot(path: str, parent: str, message: str) -> str:
+    """One commit on top of `parent` holding the project as it is at HEAD,
+    without its private files. Neither the branch nor the folder is
+    touched: the tree is put together in an index of its own."""
+    private = private_paths(path)
+    with tempfile.TemporaryDirectory(prefix="petacore-index-") as tmp:
+        env = dict(os.environ, GIT_INDEX_FILE=os.path.join(tmp, "index"))
+        _run(["read-tree", "HEAD"], cwd=path, env=env)
+        if private:
+            _run(["update-index", "--force-remove", "-z", "--stdin"],
+                 cwd=path, env=env, feed="\0".join(private) + "\0")
+        tree = _run(["write-tree"], cwd=path, env=env)
+    if tree == _run(["rev-parse", parent + "^{tree}"], cwd=path):
+        return parent            # nothing new to publish
+    return _run(_identity(path) + ["commit-tree", tree, "-p", parent,
+                                   "-m", message], cwd=path)
+
+
 def push_branch(path: str, token: str, branch: str = "main",
                 message: str = "Petacore"):
     """Commit what has changed and put it on `branch` at origin.
@@ -250,6 +322,11 @@ def push_branch(path: str, token: str, branch: str = "main",
     Whatever is already on that branch on GitHub is kept: local work is
     replayed on top of it. Two unrelated histories are never forced
     together — that stops with an error instead of overwriting anything.
+
+    The one exception is a repository this project publishes snapshots to:
+    its own history stays here and every release is one commit there. It is
+    recognised by the branch on GitHub still being exactly the snapshot
+    sent last; if anyone has added to it since, it stops like the rest.
     Returns (commit, kept_back_paths).
     """
     if not BRANCH.match(branch or "") or branch.endswith(".lock"):
@@ -272,6 +349,14 @@ def push_branch(path: str, token: str, branch: str = "main",
             # were already on GitHub.
             _run(["fetch", "--no-tags", "origin", "refs/heads/" + branch],
                  cwd=path, env=env)
+            there = _run(["rev-parse", "FETCH_HEAD"], cwd=path)
+            if there == _last_published(path) and not _related(path, there):
+                commit = _snapshot(path, there, message)
+                _run(["push", "origin", f"{commit}:refs/heads/{branch}"],
+                     cwd=path, env=env)
+                pq.record_git(url)
+                remember_published(path, commit)
+                return commit, kept
             try:
                 _run(_identity(path) + ["rebase", "--no-fork-point",
                                         "--no-autostash", "FETCH_HEAD"],

@@ -1,7 +1,7 @@
 # Petacore
 
 **The desktop workbench for building and shipping Linux software.**
-Version 1.1 Beta 3 · Linux desktop · English, Türkçe, Deutsch, Français, 中文, Українська, العربية (السعودية), العربية (فلسطين)
+Version 1.1 Beta 3.1 · Linux desktop · English, Türkçe, Deutsch, Français, 中文, Українська, العربية (السعودية), العربية (فلسطين)
 
 ![Petacore main window](docs/screenshot.png)
 
@@ -26,11 +26,11 @@ It runs entirely on your own computer, works on ordinary project folders, and on
 
 ## Get started
 
-1. Unpack Petacore and run `./install.sh` in that folder (as yourself, not with sudo).
+1. Download the `.deb` from [Releases](https://github.com/petacomm/Petacore/releases) and open it with your software centre — or unpack the source and run `./install.sh` in that folder (as yourself, not with sudo).
 2. Open Petacore from your applications menu; a short wizard asks for your language, offers to connect GitHub, and asks where your projects should go — Google Drive or Nextcloud.
 3. Create your first project with the **+** button — paste a GitHub address to download an existing one, or start fresh.
 
-📖 **Full user manual:** [docs/Petacore-User-Manual.pdf](docs/Petacore-User-Manual.pdf) — the manual in six languages (the two Arabic variants are in the app; the manual follows). The PDF still describes 1.1 Beta 2; the reference below is current.
+📖 **Full user manual:** [docs/Petacore-User-Manual.pdf](docs/Petacore-User-Manual.pdf) — the manual in six languages (the two Arabic variants are in the app; the manual follows).
 
 ---
 
@@ -64,7 +64,7 @@ Before you start, please read this manual carefully. It describes every part of 
 
 - **Developer:** Petacomm I.S.
 - **Product:** Petacomm Petacore
-- **Version described:** 1.1 Beta 3
+- **Version described:** 1.1 Beta 3.1
 - **Project page:** github.com/petacomm/petacore
 
 ## 2. Technical description
@@ -125,7 +125,7 @@ Petacore relies on proven, standard tools. The installer sets them up; a missing
 3. When system packages are needed, it asks for your password once and installs them with apt.
 4. Petacore then appears in your applications menu, and the command `petacore` starts it from a terminal.
 
-> **Note** — Petacore can also be installed from a .deb package. The result is the same.
+> **Note** — Petacore can also be installed from its .deb package: open the file with your software centre. It is then installed for everyone on the computer and starts from the applications menu. Use one way or the other, not both.
 
 ### 3.2 First start
 
@@ -269,6 +269,7 @@ A GPG key is your digital signature: it proves that a package really comes from 
 Versions keeps every release the project has shipped, newest first, together with its packages. It has two tabs: New Version and Version Library.
 
 - New Version builds the release from the project files as they are now: version number, release type (Stable, Release Candidate, Beta, Alpha), pre-release number, formats (.deb, .rpm), signing and release notes. The preview shows both the name people read (“1.6 Beta 2”) and the version package managers compare (“1.6~beta2”).
+- A .deb puts the program in the applications menu, with its icon, when the project has something to start. Packages the program needs are read from debian/control. Files marked export-ignore in .gitattributes stay out of the package.
 - The Version Library groups releases by series (1.6, 2.0 …) and marks the latest one. Each release shows its packages, its signature and its notes.
 - View Code opens the code of any release — read straight from that release's own package, exactly as it was shipped, read-only. Files can be filtered and their contents copied.
 - Older .deb or .rpm files can be dropped onto the page to bring a release into the history; the originals stay where they are.
@@ -333,6 +334,7 @@ The GitHub button at the top of the window opens Upload to GitHub. In one step t
 - Pick a version from the suggestions — for example 1.0 Beta 3, 1.0 Beta 2.1, 1.0 RC 1 or 1.0 — or type your own. A version already in the library but not yet on GitHub is suggested first.
 - The tag is made from the version (v1.0-beta.3); betas, alphas and release candidates are marked as pre-releases.
 - If the project has no GitHub repository yet, one is created — private by default.
+- The pencil beside the repository's name ties the project to another repository, for example when the address was wrong.
 - The branch is main unless you change it. Release notes are optional; left empty, GitHub writes them from the commits.
 - The .deb and .rpm of that version from the Version Library are attached to the release.
 - Turn off “Publish as a new version” to upload only the code.
@@ -538,15 +540,15 @@ Passwords typed here are used once and never kept. The key is stored encrypted a
 
 ### 11.2 Uninstalling
 
-Run `./uninstall.sh` from the Petacore folder, as yourself. Removing the program and deleting your snapshots and backups are asked as two separate questions, and nothing is deleted until you confirm. Your project folders are never touched.
+Run `./uninstall.sh` from the Petacore folder, as yourself. Removing the program and deleting your snapshots and backups are asked as two separate questions, and nothing is deleted until you confirm. Your project folders are never touched. If you installed the .deb, remove Petacore in your software centre instead.
 
 ## 12. Licence and copyright
 
-© Petacomm I.S. 2026. All rights reserved. Petacomm Petacore is a trademark of Petacomm I.S. The name is written plainly, with no trademark sign.
+© Petacomm I.S. 2026. Petacore is free software: you may use, study, change and share it under the GNU General Public License, version 3 (GPL-3.0-only). It comes without any warranty. The full text is in the file [LICENSE](LICENSE). The licence covers the program, not the name: Petacomm Petacore is a trademark of Petacomm I.S. The name is written plainly, with no trademark sign.
 
 Petacore uses free and open-source components, which remain the property of their authors and are used under their own licences. GitHub, Google Drive, VirusTotal, GNOME, KDE Plasma, Ubuntu and Debian are trademarks of their respective owners.
 
-This manual describes Petacore 1.1 Beta 3. Features may change in later versions.
+This manual describes Petacore 1.1 Beta 3.1. Features may change in later versions.
 
 ## 13. Source layout
 
@@ -587,7 +589,9 @@ petacore/
 │   ├── launcher.py           # interface switching, package installation
 │   └── util.py               # helpers
 ├── data/                     # desktop entry and icons
+├── debian/control            # what the .deb needs
 ├── docs/                     # user manual (PDF) and screenshot
+├── LICENSE                   # GPL-3.0
 ├── install.sh / uninstall.sh
 └── security_tests.py
 ```
